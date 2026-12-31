@@ -73,3 +73,25 @@ Git snapshot checkpoints are lite and verify-only: HEAD + dirty-state
 hash are recorded at a checkpoint, fork reports (or, with
 `requireSnapshotMatch`, enforces) the match, and the worktree is never
 modified. See `src/matrix.ts`, `src/replay.ts`, `src/snapshot.ts`.
+
+## Structured query & saved views (0.5)
+
+`src/query.ts` owns the versioned JSON query spec (strict parsing,
+`queryHash`) and the saved-views store (`<root>/views.json`, hash-pinned,
+overwrite only on explicit request); `LedgerIndex.queryStructured` in
+`src/sqlite-index.ts` compiles a validated spec to parameterized SQL over
+the derived index (values are only ever bound parameters). Run leaves
+filter `runs`; event leaves are separate `EXISTS` subqueries for the runs
+target (a `data` matcher's kind/tool bind to its own event) and direct
+predicates for the events target, which joins back to `runs` for
+status/label leaves. `data` matchers run through a registered
+deterministic SQL function reusing the policy arg-matcher code, so
+equals/contains/pattern/exists mean the same thing in policy, oracle and
+query; expression indexes cover `data.model` and the effective policy
+decision. Index freshness is part of the contract: missing → build,
+stale → rebuild (chain-verified; tampered runs throw
+`IndexVerificationError` and the old index is untouched), or with
+`autoRefresh: false` an explicit `IndexStaleError`/`allowStale` choice.
+Consumers: CLI `query --spec|--view` and `views …`, simulator traffic
+selection (`policy simulate --view|--query`, provenance pinned in the
+report), and the console's read-only `/api/views[/:name[/run]]`.

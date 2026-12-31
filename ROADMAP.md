@@ -77,8 +77,21 @@
       sound. (`parseOracleSpec`/`evaluateOracle`/`autoBisectOracle` +
       `oracle check|bisect --spec file [--md]`; chain verified first,
       tampered runs refused; `oracleHash` pins the spec in reports)
-- [ ] Structured query & saved views over the SQLite index, feeding
-      simulator traffic selection and console investigation.
+- [x] Structured query & saved views over the SQLite index, feeding
+      simulator traffic selection and console investigation: versioned
+      JSON query spec (`parseQuerySpec`/`queryHash`, strict unknown-field
+      rejection, empty query is an error — `"all": true` is explicit,
+      limit 1..1000 throws out-of-range) compiled to parameterized SQL
+      (`LedgerIndex.queryStructured`/`selectRunIds`; run/event leaves,
+      anyOf/allOf/not, model/tool-glob/effective-policy-decision/data
+      matchers with policy arg-matcher semantics, deterministic order,
+      total/truncated). Saved views in `<root>/views.json`
+      (hash-pinned, tamper-evident, overwrite only with `--force`).
+      `policy simulate --view NAME | --query file` selects traffic and
+      pins the selection in the report; console serves read-only
+      `/api/views[/:name[/run]]`. Missing index auto-builds, stale
+      auto-refreshes (or refuses with `autoRefresh: false`), tampered
+      chains refuse instead of serving stale results
 - [ ] Redaction profiles: versioned, fingerprinted redaction rules so
       simulator/attestation know exactly what was hidden.
 

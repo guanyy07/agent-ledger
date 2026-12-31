@@ -15,10 +15,14 @@ import { autoBisectOracle, evaluateOracle, oracleBisectToMarkdown, oracleToMarkd
 import { McpProxy } from "./proxy.js";
 import { replayMatrix, matrixToMarkdown } from "./matrix.js";
 import { resumePlan } from "./replay.js";
-import { simulatePolicy, simulationToMarkdown } from "./simulate.js";
+import {
+  getView, loadViewStore, parseQuerySpec, queryHash, removeView, saveView, saveViewStore, viewsPath,
+  type QuerySpec,
+} from "./query.js";
+import { simulatePolicy, simulationToMarkdown, type SimulationSelection } from "./simulate.js";
 import { captureFsSnapshot, captureGitSnapshot } from "./snapshot.js";
 import { serveConsole } from "./server.js";
-import { LedgerIndex } from "./sqlite-index.js";
+import { IndexVerificationError, LedgerIndex, type QueryResult } from "./sqlite-index.js";
 import { LedgerStore } from "./store.js";
 import type { EventKind, Policy, ReplayBundle, RunStatus } from "./types.js";
 
@@ -57,12 +61,22 @@ Usage:
   agent-ledger query runs|events [--status S] [--name text] [--label k=v]
                      [--tool T] [--kind K] [--text text] [--run ID]
                      [--since ISO] [--until ISO] [--limit N]   (JSON output)
+  agent-ledger query --spec query.json | --view NAME [--views file]
+                     structured query over the SQLite index (JSON; zero
+                     matches exits 0 with total 0; tampered chain exits 1)
+  agent-ledger views list|show NAME|run NAME [--views file]
+  agent-ledger views save NAME --spec query.json [--description text] [--force]
+                     save a named query (refuses to overwrite without --force)
+  agent-ledger views remove NAME
   agent-ledger approvals                 list approval queue
   agent-ledger approve <id> | deny <id>
   agent-ledger policy check <tool> [argsJson] [--policy file]
   agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json]
-                     [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
-                     what-if: candidate policy over recorded history (default: all runs)
+                     [runId... | --view NAME | --query query.json] [--md]
+                     [--fail-on loosened|any-flip|inconclusive]
+                     what-if: candidate policy over recorded history (default:
+                     all runs; --view/--query select traffic via the index,
+                     spec limit applies, empty selection is an error)
   agent-ledger attest keygen [--private file] [--public file]
                      generate an Ed25519 signing key (private key 0600, never overwritten)
   agent-ledger attest sign <runId> [--key private.pem] [--policy file]
@@ -104,6 +118,32 @@ function positionals(args: string[], valueFlags: string[]): string[] {
     if (!args[i].startsWith("--")) out.push(args[i]);
   }
   return out;
+}
+
+/** Resolve --view/--query to a spec + selection provenance, or null. */
+function selectionSpec(
+  store: LedgerStore, args: string[],
+): { spec: QuerySpec; selection: Omit<SimulationSelection, "runIds"> } | { error: string } | null {
+  const viewName = flag(args, "--view");
+  const queryFile = flag(args, "--query") ?? flag(args, "--spec");
+  if (viewName && queryFile) return { error: "--view and --query/--spec are mutually exclusive" };
+  if (viewName) {
+    const viewsFile = flag(args, "--views") ?? viewsPath(store.root);
+    const view = getView(loadViewStore(viewsFile), viewName);
+    if (!view) return { error: `no saved view named "${viewName}" in ${viewsFile}` };
+    return { spec: view.spec, selection: { source: "view", view: view.name, queryHash: view.queryHash } };
+  }
+  if (queryFile) {
+    const spec = parseQuerySpec(readFileSync(queryFile, "utf8"));
+    return { spec, selection: { source: "query", queryHash: queryHash(spec) } };
+  }
+  return null;
+}
+
+/** Run a structured query; tampered chains surface as IndexVerificationError. */
+function runStructured(store: LedgerStore, spec: QuerySpec): QueryResult {
+  const idx = new LedgerIndex(store);
+  try { return idx.queryStructured(spec); } finally { idx.close(); }
 }
 
 function printAttestationResult(r: AttestationResult): void {
@@ -364,8 +404,39 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "query": {
+      // Structured form: query --spec file | --view NAME. Zero matches is a
+      // normal result (exit 0, total 0); a tampered chain exits 1.
+      if (args.includes("--spec") || args.includes("--view")) {
+        const unknown = args.filter((x) => x.startsWith("--") &&
+          !["--spec", "--view", "--views"].includes(x));
+        const stray = positionals(args, ["--spec", "--view", "--views"]);
+        if (unknown.length || stray.length) {
+          console.error("usage: query --spec query.json | --view NAME [--views file]");
+          return 2;
+        }
+        let sel;
+        try { sel = selectionSpec(store, args); }
+        catch (err) {
+          console.error(`query: ${err instanceof Error ? err.message : String(err)}`);
+          return 2;
+        }
+        if (!sel || "error" in sel) { console.error(`query: ${sel?.error ?? "no spec"}`); return 1; }
+        try {
+          console.log(JSON.stringify(runStructured(store, sel.spec), null, 2));
+        } catch (err) {
+          console.error(`query: ${err instanceof Error ? err.message : String(err)}`);
+          return err instanceof IndexVerificationError ? 1 : 2;
+        }
+        return 0;
+      }
       if (args[0] !== "runs" && args[0] !== "events") {
-        console.error("usage: query runs|events [--status S] [--name text] [--label k=v] [--tool T] [--kind K] [--text text] [--run ID] [--since ISO] [--until ISO] [--limit N]");
+        console.error("usage: query runs|events [--status S] [--name text] [--label k=v] [--tool T] [--kind K] [--text text] [--run ID] [--since ISO] [--until ISO] [--limit N] | query --spec file | --view NAME");
+        return 2;
+      }
+      const legacyFlags = ["--status", "--name", "--label", "--tool", "--kind", "--text", "--run", "--since", "--until", "--limit"];
+      const unknownLegacy = args.filter((x) => x.startsWith("--") && !legacyFlags.includes(x));
+      if (unknownLegacy.length) {
+        console.error(`query: unknown flag ${unknownLegacy[0]} (refusing to guess)`);
         return 2;
       }
       const labelFlag = flag(args, "--label");
@@ -394,6 +465,67 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case "views": {
+      const sub = args[0];
+      const rest = args.slice(1);
+      const viewsFile = flag(rest, "--views") ?? viewsPath(store.root);
+      const unknown = rest.filter((x) => x.startsWith("--") &&
+        !["--views", "--spec", "--description", "--force"].includes(x));
+      if (unknown.length) { console.error(`views: unknown flag ${unknown[0]} (refusing to guess)`); return 2; }
+      let viewStore;
+      try { viewStore = loadViewStore(viewsFile); }
+      catch (err) {
+        console.error(`views: ${err instanceof Error ? err.message : String(err)}`);
+        return 2;
+      }
+      if (sub === "list") {
+        if (!viewStore.views.length) console.log(`(no saved views: ${viewsFile})`);
+        for (const v of viewStore.views) {
+          console.log(`${v.name}  ${v.spec.target}  query=${v.queryHash.slice(0, 12)}…  updated ${v.updatedAt}${v.description ? `  ${v.description}` : ""}`);
+        }
+        return 0;
+      }
+      const [name] = positionals(rest, ["--views", "--spec", "--description"]);
+      if (sub === "show" || sub === "run" || sub === "remove") {
+        if (!name) { console.error(`usage: views ${sub} NAME [--views file]`); return 2; }
+        const view = getView(viewStore, name);
+        if (!view) { console.error(`views: no saved view named "${name}" in ${viewsFile}`); return 1; }
+        if (sub === "show") { console.log(JSON.stringify(view, null, 2)); return 0; }
+        if (sub === "remove") {
+          saveViewStore(viewsFile, removeView(viewStore, name).store);
+          console.log(`removed view "${name}" from ${viewsFile}`);
+          return 0;
+        }
+        try {
+          console.log(JSON.stringify(runStructured(store, view.spec), null, 2));
+        } catch (err) {
+          console.error(`views run: ${err instanceof Error ? err.message : String(err)}`);
+          return err instanceof IndexVerificationError ? 1 : 2;
+        }
+        return 0;
+      }
+      if (sub === "save") {
+        const specFile = flag(rest, "--spec");
+        if (!name || !specFile) {
+          console.error("usage: views save NAME --spec query.json [--description text] [--force] [--views file]");
+          return 2;
+        }
+        try {
+          const { store: next, view, replaced } = saveView(
+            viewStore, name, readFileSync(specFile, "utf8"),
+            { description: flag(rest, "--description"), overwrite: rest.includes("--force") });
+          saveViewStore(viewsFile, next);
+          console.log(`${replaced ? "replaced" : "saved"} view "${view.name}" (${view.spec.target}, query=${view.queryHash.slice(0, 12)}…) -> ${viewsFile}`);
+        } catch (err) {
+          console.error(`views save: ${err instanceof Error ? err.message : String(err)}`);
+          return 2;
+        }
+        return 0;
+      }
+      console.error("usage: views list|show NAME|save NAME --spec file [--force]|remove NAME|run NAME");
+      return 2;
+    }
+
     case "approvals": {
       for (const a of store.listApprovals()) {
         console.log(`${a.id}  ${a.status.padEnd(8)}  ${a.tool}  ${JSON.stringify(a.args)}  (${a.reason})`);
@@ -415,9 +547,46 @@ async function main(argv: string[]): Promise<number> {
         if (failOn !== undefined && !["loosened", "any-flip", "inconclusive"].includes(failOn)) {
           console.error("usage: --fail-on loosened|any-flip|inconclusive"); return 2;
         }
-        const flagValues = new Set([flag(args, "--policy"), flag(args, "--baseline-policy"), failOn]);
-        const runIds = args.slice(1).filter((x) => !x.startsWith("--") && !flagValues.has(x));
-        const ids = runIds.length ? runIds : store.listRuns().map((r) => r.runId);
+        const simFlags = ["--policy", "--baseline-policy", "--fail-on", "--view", "--query", "--views", "--md"];
+        const unknownSim = args.slice(1).filter((x) => x.startsWith("--") && !simFlags.includes(x));
+        if (unknownSim.length) {
+          console.error(`policy simulate: unknown flag ${unknownSim[0]} (refusing to guess)`);
+          return 2;
+        }
+        const runIds = positionals(args.slice(1),
+          ["--policy", "--baseline-policy", "--fail-on", "--view", "--query", "--views"]);
+        let selection: SimulationSelection | undefined;
+        let ids: string[];
+        if (args.includes("--view") || args.includes("--query")) {
+          if (runIds.length) {
+            console.error("policy simulate: runId arguments and --view/--query selection are mutually exclusive");
+            return 2;
+          }
+          let sel;
+          try { sel = selectionSpec(store, args); }
+          catch (err) {
+            console.error(`policy simulate: ${err instanceof Error ? err.message : String(err)}`);
+            return 2;
+          }
+          if (!sel || "error" in sel) {
+            console.error(`policy simulate: ${sel?.error ?? "no selection"}`);
+            return 1;
+          }
+          try {
+            const idx = new LedgerIndex(store);
+            try { ids = idx.selectRunIds(sel.spec); } finally { idx.close(); }
+          } catch (err) {
+            console.error(`policy simulate: ${err instanceof Error ? err.message : String(err)}`);
+            return err instanceof IndexVerificationError ? 1 : 2;
+          }
+          if (!ids.length) {
+            console.error("policy simulate: selection matched 0 runs — no traffic to simulate (check the view/query and its limit)");
+            return 2;
+          }
+          selection = { ...sel.selection, runIds: ids };
+        } else {
+          ids = runIds.length ? runIds : store.listRuns().map((r) => r.runId);
+        }
         if (!ids.length) { console.error("policy simulate: no runs in store"); return 2; }
         // Fail closed: never simulate over a tampered chain and call it evidence.
         for (const id of ids) {
@@ -428,7 +597,10 @@ async function main(argv: string[]): Promise<number> {
         const report = simulatePolicy(
           ids.map((runId) => ({ runId, events: store.readEvents(runId) })),
           loadPolicy(args),
-          baselineFile ? { baselinePolicy: parsePolicy(readFileSync(baselineFile, "utf8")) } : {},
+          {
+            ...(baselineFile ? { baselinePolicy: parsePolicy(readFileSync(baselineFile, "utf8")) } : {}),
+            ...(selection ? { selection } : {}),
+          },
         );
         console.log(args.includes("--md") ? simulationToMarkdown(report) : JSON.stringify(report, null, 2));
         if (failOn === "loosened" && report.summary.loosened > 0) return 1;

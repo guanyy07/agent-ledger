@@ -86,9 +86,11 @@ agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
 agent-ledger export <runId> <file> | import <file> [--as ID]
 agent-ledger archive <runId> [--remove] | archives | restore <runId> [--as ID]
 agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
+agent-ledger query --spec query.json | --view NAME   # structured query (JSON)
+agent-ledger views list | show NAME | save NAME --spec query.json [--force] | remove NAME | run NAME
 agent-ledger approvals | approve <id> | deny <id>
 agent-ledger policy check <tool> [argsJson] [--policy file]
-agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json] [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
+agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json] [runId... | --view NAME | --query query.json] [--md] [--fail-on loosened|any-flip|inconclusive]
 agent-ledger oracle check <runId> --spec file [--md]   # good|bad|indeterminate, exit 0 only when good
 agent-ledger oracle bisect <runId> --spec file [--md]  # first event where the verdict turns bad
 agent-ledger attest keygen | sign <runId> [--policy file] [--out file]
@@ -286,6 +288,96 @@ judges the record, not the real world. A forbidden call that was never
 recorded passes `tool-forbidden`; pair it with the proxy/policy layer and
 attestation if you need the record itself to be trustworthy.
 
+## Structured query & saved views
+
+Cross-run questions — *"prod runs last week where a write was denied"*,
+*"every event where the model was X and args.path ended in .md"* — are a
+versioned JSON spec executed over the optional SQLite index
+(`node:sqlite`, Node >= 22.5; the JSONL log stays the source of truth):
+
+```json
+{
+  "version": 1,
+  "target": "runs",
+  "where": {
+    "status": ["finished", "failed"],
+    "label": { "key": "env", "value": "prod" },
+    "model": "gpt-x",
+    "toolGlob": "write_*",
+    "policyDecision": "deny",
+    "since": "2027-01-01T00:00:00Z",
+    "data": { "kind": "tool.call", "toolGlob": "write_*",
+              "path": "$.args.path", "pattern": "\\.md$" }
+  },
+  "limit": 50
+}
+```
+
+```bash
+agent-ledger query --spec query.json            # {total, count, truncated, results, queryHash, …}
+agent-ledger views save prod-denied --spec query.json --description "prod runs with a denial"
+agent-ledger views list | show prod-denied | run prod-denied | remove prod-denied
+agent-ledger query --view prod-denied
+agent-ledger policy simulate --policy candidate.json --view prod-denied --md
+# …or ad-hoc traffic selection:  policy simulate --query query.json
+```
+
+`target` is `runs` or `events`. Leaves in one `where` object are ANDed;
+`anyOf` / `allOf` / `not` nest further `where` objects. Run leaves:
+`status`, `nameContains`/`nameEquals`, `label`/`labels`, `runId`,
+`parentRunId`, `minEvents`/`maxEvents`, `since`/`until` (run `createdAt`;
+event `ts` for the events target), `updatedSince`/`updatedUntil`. Event
+leaves: `kind`, `tool`/`toolGlob` (`*` glob, case-sensitive), `model` /
+`modelContains` (`data.model` on `llm.request`/`llm.response`),
+`policyDecision` (the *effective* decision — dry-run `wouldDecision`
+counts), `textContains` (literal substring of the redacted data JSON),
+`eventSince`/`eventUntil`, `seqMin`/`seqMax` (events target), and `data`
+matchers (`path` + exactly one of `equals`/`contains`/`pattern`/`exists`,
+same semantics as policy arg matchers and oracle `data-match`). For the
+runs target each event leaf is its own EXISTS — `model` + `tool` may be
+satisfied by different events — except a data matcher's optional
+`kind`/`tool`/`toolGlob`, which bind to the event carrying the data.
+For the events target, `status`/`nameContains`/`label(s)` describe the
+event's run. `nameContains`/`textContains` are ASCII case-insensitive
+(like the legacy `query runs|events` flags, which still work); the rest
+are exact. Ordering is deterministic (`created-asc`/`created-desc`/
+`name-asc` for runs, `ts-asc`/`ts-desc` for events, explicit
+tie-breakers), and results carry `total` vs the `offset`/`limit` window
+plus `truncated`.
+
+Fail-closed, like the other specs: unknown fields, fields for the wrong
+target, illegal enums/timestamps/regexes/paths all throw; an **empty
+query is an error, never silently everything** — say `"all": true`
+explicitly; `limit` must be 1..1000 and throws out-of-range instead of
+clamping, so a saved view means exactly what it says. Zero matches is a
+normal result (`total: 0`, exit 0). A missing index file is built on
+first use and a stale one auto-refreshes — rebuild verifies every hash
+chain, so a tampered run makes the query refuse (exit 1) and leaves the
+previous index untouched rather than serving pre-tamper results. With
+`autoRefresh: false` in the library, structured queries throw
+`IndexStaleError` unless `allowStale` is passed explicitly.
+
+**Saved views** live in `.agent-ledger/views.json` (next to `trust.json`;
+`--views file` overrides). Saving validates the spec and pins its
+`queryHash` (sha256 over the canonical spec); loading re-validates and
+rejects a hand-edited file whose hash no longer matches. Saving over an
+existing name is refused without `--force` (replacement preserves
+`createdAt`) — a view name may be pinned in CI, so swapping its meaning
+should be explicit. Unknown view names exit 1; usage/IO/bad-spec exit 2.
+The console serves views read-only (`GET /api/views`, `/api/views/:name`,
+`/api/views/:name/run`, plus a Saved views card); creating/removing
+views stays in the CLI/library.
+
+**Simulator traffic selection** is the point: `policy simulate --view
+NAME` or `--query file` selects the run set through the index instead of
+"all runs" (an events-target spec selects its distinct runs; the spec's
+`limit` applies). Mixing selection with explicit runIds, or a selection
+matching zero runs, is an error rather than a silent fallback — and the
+report pins the selection (`source`, view name, `queryHash`, run ids) so
+the evidence set is auditable. Library: `parseQuerySpec`, `queryHash`,
+`LedgerIndex.queryStructured` / `selectRunIds`, `loadViewStore` /
+`saveView` / `removeView` (also the `agent-ledger/query` subpath).
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -324,7 +416,8 @@ snapshot checkpoints, replay matrix, deterministic parallel tool-call
 fan-out, policy impact simulator, signed attestation & trust store
 (Ed25519 sign/verify, revocation, offline bundle verification),
 run oracle & auto-bisect (good|bad|indeterminate invariants, first-bad
-prefix by binary search), 84 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+prefix by binary search), structured query & saved views over the SQLite
+index (feeding simulator traffic selection and the console), 94 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

@@ -40,6 +40,23 @@ export interface SimulateOptions {
    * or for candidate-vs-current diffs.
    */
   baselinePolicy?: Policy;
+  /**
+   * How the run set was chosen (e.g. a structured query / saved view),
+   * pinned into the report so the traffic selection is auditable.
+   * Pure metadata — `simulatePolicy` still simulates exactly `runs`.
+   */
+  selection?: SimulationSelection;
+}
+
+/** Provenance of the simulated run set (structured query / saved view). */
+export interface SimulationSelection {
+  source: "query" | "view";
+  /** Saved-view name, when source is "view". */
+  view?: string;
+  /** sha256 over the canonical query spec (queryHash). */
+  queryHash: string;
+  /** Run ids the selection produced, in selection order. */
+  runIds: string[];
 }
 
 export type FlipKind = "tightened" | "loosened";
@@ -86,6 +103,8 @@ export interface SimulationSummary {
 export interface SimulationReport {
   /** sha256 over the canonical candidate policy — pin what was simulated. */
   candidatePolicyHash: string;
+  /** Present when the run set came from a query/view selection. */
+  selection?: SimulationSelection;
   baselineSource: "recorded" | "policy";
   baselinePolicyHash?: string;
   summary: SimulationSummary;
@@ -281,6 +300,7 @@ export function simulatePolicy(
 
   return {
     candidatePolicyHash: hashValue(candidate),
+    ...(options.selection ? { selection: options.selection } : {}),
     baselineSource: baselinePolicy ? "policy" : "recorded",
     ...(baselinePolicy ? { baselinePolicyHash: hashValue(baselinePolicy) } : {}),
     summary,
@@ -298,6 +318,9 @@ export function simulationToMarkdown(report: SimulationReport): string {
     `Candidate policy \`${report.candidatePolicyHash.slice(0, 12)}\` vs ${
       report.baselineSource === "recorded" ? "recorded decisions" : `baseline policy \`${report.baselinePolicyHash?.slice(0, 12)}\``
     } over ${s.runs} run(s), ${s.totalCalls} recorded tool call(s).`,
+    ...(report.selection
+      ? [`Traffic selected by ${report.selection.source === "view" ? `saved view \`${report.selection.view}\`` : "structured query"} (query \`${report.selection.queryHash.slice(0, 12)}\`): ${report.selection.runIds.length} run(s).`]
+      : []),
     "",
     `- **Flips: ${s.flips}** (${s.tightened} tightened, ${s.loosened} loosened) of ${s.compared} compared`,
     `- Newly blocked writes: **${s.newlyBlockedWrites}** · newly allowed writes: **${s.newlyAllowedWrites}**`,

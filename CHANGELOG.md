@@ -1,6 +1,35 @@
 # Changelog
 
 ## [Unreleased]
+- Structured query & saved views (0.5 direction): versioned JSON query
+  spec (`parseQuerySpec`/`queryHash` + `./query` subpath export) executed
+  over the SQLite index (`LedgerIndex.queryStructured`/`selectRunIds`).
+  Run/event leaves (status, name, labels, model, tool/tool-glob, event
+  kind, effective policy decision incl. dry-run `wouldDecision`, time
+  ranges, `data` matchers with policy arg-matcher semantics) compose with
+  `anyOf`/`allOf`/`not`; for runs each event leaf is its own EXISTS
+  (a data matcher's kind/tool bind to the same event). Strict and
+  fail-closed: unknown fields/operators, wrong-target fields, illegal
+  enums/timestamps/regexes/paths throw; an empty query is an error
+  (`"all": true` selects everything explicitly); `limit` 1..1000 throws
+  out-of-range instead of clamping; ordering is deterministic and
+  results carry `total`/`count`/`truncated` (zero matches exits 0).
+  Saved views in `<root>/views.json` (`views list|show|save|remove|run`,
+  `--views file` override): spec validated and hash-pinned on save,
+  hand-edited stores rejected wholesale, same-name overwrite refused
+  without `--force` (createdAt preserved). `policy simulate --view NAME`
+  / `--query file` selects simulator traffic through the index (spec
+  limit applies; empty selection and mixing with runId args are errors;
+  selection provenance pinned in the report/Markdown). Console gains
+  read-only `GET /api/views`, `/api/views/:name`, `/api/views/:name/run`
+  plus a Saved views card. Index behaviour: missing file auto-builds,
+  stale auto-refreshes, `autoRefresh: false` structured queries throw
+  `IndexStaleError` (explicit `allowStale` opt-in), tampered chains
+  throw `IndexVerificationError` and leave the previous index untouched
+  (CLI exit 1; usage/IO/bad spec exit 2; unknown view exit 1). Legacy
+  `query runs|events` flags unchanged, except unknown flags are now
+  rejected instead of silently ignored (same for `policy simulate`).
+  Tests 84 → 94.
 - Run oracle & auto-bisect (0.5 direction): `parseOracleSpec` /
   `evaluateOracle` / `autoBisectOracle` / `oracleHash` /
   `oracleToMarkdown` + `oracle check|bisect <runId> --spec file [--md]`

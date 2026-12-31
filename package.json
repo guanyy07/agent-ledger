@@ -80,6 +80,10 @@
     "./attest": {
       "import": "./dist/src/attest.js",
       "types": "./dist/src/attest.d.ts"
+    },
+    "./query": {
+      "import": "./dist/src/query.js",
+      "types": "./dist/src/query.d.ts"
     }
   },
   "files": [

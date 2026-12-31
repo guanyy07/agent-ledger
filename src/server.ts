@@ -1,6 +1,8 @@
 import { createServer, type Server } from "node:http";
 import { diffRuns } from "./diff.js";
+import { getView, loadViewStore, viewsPath } from "./query.js";
 import { resumePlan } from "./replay.js";
+import { IndexVerificationError, LedgerIndex } from "./sqlite-index.js";
 import type { LedgerStore } from "./store.js";
 
 /**
@@ -14,6 +16,9 @@ import type { LedgerStore } from "./store.js";
  *   GET  /api/runs                run list
  *   GET  /api/runs/:id            meta + events + verify + resume plan
  *   GET  /api/diff?a=<id>&b=<id>  trajectory diff
+ *   GET  /api/views               saved views (read-only list)
+ *   GET  /api/views/:name         one saved view (spec + queryHash)
+ *   GET  /api/views/:name/run     execute it over the SQLite index
  *   GET  /api/approvals           approval queue
  *   POST /api/approvals/:id       {granted: boolean}
  *   POST /api/runs/:id/fork       {atSeq?: number, name?: string}
@@ -96,6 +101,12 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 </div>
 
 <div class="card">
+  <h2>Saved views</h2><p class="sub">named structured queries over the SQLite index — read-only here; create with <code>agent-ledger views save</code></p>
+  <div id="views">…</div>
+  <div id="view-result" style="margin-top:14px"></div>
+</div>
+
+<div class="card">
   <h2>Timeline <span id="tl-title" class="muted"></span></h2>
   <p class="sub">live tail via SSE — new events append as they land</p>
   <div id="timeline" class="empty">select a run above to inspect its timeline</div>
@@ -123,7 +134,10 @@ try{const t=localStorage.getItem("aledger-theme");if(t)document.documentElement.
 let tailSource=null;
 async function load(){
   const q=encodeURIComponent($("search").value||""),st=encodeURIComponent($("status-filter").value||"");
-  const [runs,approvals]=await Promise.all([api("/api/runs?q="+q+"&status="+st),api("/api/approvals")]);
+  const [runs,approvals,views]=await Promise.all([api("/api/runs?q="+q+"&status="+st),api("/api/approvals"),api("/api/views").catch(()=>[])]);
+  $("views").innerHTML=views.length?("<table><thead><tr><th>view</th><th>target</th><th>query</th><th>description</th><th></th></tr></thead><tbody>"+
+    views.map(v=>"<tr><td><code>"+esc(v.name)+"</code></td><td>"+esc(v.spec.target)+"</td><td><code>"+esc(v.queryHash.slice(0,12))+"…</code></td><td>"+esc(v.description||"")+'</td><td><button onclick="runView(\''+esc(v.name)+'\')">run</button></td></tr>').join("")+"</tbody></table>")
+    :'<div class="empty">no saved views — save one with <code>agent-ledger views save NAME --spec query.json</code></div>';
   const pending=approvals.filter(a=>a.status==="pending").length;
   $("status").textContent=runs.length+" run(s) · "+pending+" pending approval(s)";
   $("stat-runs").textContent=runs.length;
@@ -140,6 +154,12 @@ async function load(){
     sel.innerHTML=runs.map(r=>'<option value="'+esc(r.runId)+'">'+esc(r.name)+" ("+esc(r.runId)+")</option>").join("");
     if(cur)sel.value=cur;}
   if(runs.length>1)$("diff-b").selectedIndex=runs.length-1;
+}
+async function runView(name){
+  try{
+    const r=await api("/api/views/"+encodeURIComponent(name)+"/run");
+    $("view-result").innerHTML="<p><span class=pill>"+esc(name)+"</span> "+r.count+" of "+r.total+" "+esc(r.target)+(r.truncated?" (truncated by limit)":"")+" · query <code>"+esc(r.queryHash.slice(0,12))+"…</code></p><pre>"+esc(JSON.stringify(r.results,null,2))+"</pre>";
+  }catch(e){$("view-result").innerHTML='<p class="fatal">'+esc(e.message)+"</p>"}
 }
 async function decide(id,granted){await api("/api/approvals/"+id,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({granted})});load()}
 async function fork(id){const r=await api("/api/runs/"+id+"/fork",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});await load();show(r.runId)}
@@ -242,6 +262,23 @@ export function createConsoleServer(store: LedgerStore): Server {
           const a = url.searchParams.get("a"), b = url.searchParams.get("b");
           if (!a || !b) return json(400, { error: "query params a and b are required" });
           json(200, diffRuns(store.readEvents(a), store.readEvents(b)));
+        } else if (req.method === "GET" && url.pathname === "/api/views") {
+          // Read-only: views are created/removed via CLI/library, never here.
+          json(200, loadViewStore(viewsPath(store.root)).views);
+        } else if (req.method === "GET" && /^\/api\/views\/[^/]+(\/run)?$/.test(url.pathname)) {
+          const parts = url.pathname.split("/");
+          const name = decodeURIComponent(parts[3]);
+          const view = getView(loadViewStore(viewsPath(store.root)), name);
+          if (!view) return json(404, { error: `no saved view named "${name}"` });
+          if (parts[4] !== "run") return json(200, view);
+          const idx = new LedgerIndex(store);
+          try {
+            json(200, idx.queryStructured(view.spec));
+          } catch (err) {
+            // Tampered chain: refuse (409) rather than serve stale results.
+            json(err instanceof IndexVerificationError ? 409 : 400,
+              { error: err instanceof Error ? err.message : String(err) });
+          } finally { idx.close(); }
         } else if (req.method === "GET" && url.pathname === "/api/approvals") {
           json(200, store.listApprovals());
         } else if (req.method === "POST" && url.pathname.startsWith("/api/approvals/")) {

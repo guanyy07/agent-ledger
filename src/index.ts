@@ -3,10 +3,17 @@ export { replayMatrix, matrixToMarkdown } from "./matrix.js";
 export type { MatrixVariant, MatrixRow, ReplayMatrix } from "./matrix.js";
 export { captureGitSnapshot, compareGitSnapshot, verifyGitSnapshot, parseGitSnapshot, materializeGitSnapshot, captureFsSnapshot, compareFsSnapshot, verifyFsSnapshot, parseFsSnapshot } from "./snapshot.js";
 export type { GitSnapshot, SnapshotCheck, MaterializeResult, FsSnapshot, FsSnapshotCheck, FsSnapshotOptions } from "./snapshot.js";
-export { LedgerIndex, sqliteAvailable } from "./sqlite-index.js";
-export type { IndexStats, RunQuery, EventQuery, IndexedEvent } from "./sqlite-index.js";
+export { LedgerIndex, sqliteAvailable, IndexVerificationError, IndexStaleError } from "./sqlite-index.js";
+export type { IndexStats, RunQuery, EventQuery, IndexedEvent, QueryResult } from "./sqlite-index.js";
+export {
+  parseQuerySpec, queryHash, specUsesDataMatcher,
+  emptyViewStore, parseViewStore, loadViewStore, saveViewStore,
+  getView, saveView, removeView, assertViewName, viewsPath,
+  VIEW_STORE_FORMAT, VIEW_NAME_RE, QUERY_LIMIT_MAX, QUERY_LIMIT_DEFAULT,
+} from "./query.js";
+export type { QuerySpec, QueryWhere, QueryTarget, QueryOrder, QueryDataMatcher, SavedView, ViewStore } from "./query.js";
 export { simulatePolicy, simulationToMarkdown, assertSimulatablePolicy } from "./simulate.js";
-export type { SimulateRunInput, SimulateOptions, SimulatedCall, SimulationReport, SimulationSummary, FlipKind } from "./simulate.js";
+export type { SimulateRunInput, SimulateOptions, SimulationSelection, SimulatedCall, SimulationReport, SimulationSummary, FlipKind } from "./simulate.js";
 export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, PolicyEngine, resolveArgPath, matchArg } from "./policy.js";
 export { wrapFetch, detectProvider, splitSseChunks } from "./fetch.js";
 export type { WrapFetchOptions } from "./fetch.js";
