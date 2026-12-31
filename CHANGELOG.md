@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased (0.3 in progress)
+- Archival/compaction: `archiveRun` + `archive`/`archives`/`restore` CLI.
+  Finished runs archive to `archives/<runId>.bundle.json` (a replay bundle);
+  running runs and existing archives are refused, and `--remove` deletes the
+  live run only after the bundle is atomically written, re-read and
+  hash-checked, under the per-run append lock. Tests 25 → 28.
 - Multi-process append safety: per-run O_EXCL lockfile serializes seq/head
   allocation across processes (proxy + CLI + console can append to one run
   concurrently); fail-closed on lock timeout, stale locks (>30s) stolen.

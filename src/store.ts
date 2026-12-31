@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, redact, sha256 } from "./hash.js";
@@ -27,6 +27,16 @@ export function eventHash(e: Omit<LedgerEvent, "hash">): string {
   return sha256(canonical(e));
 }
 
+export interface ArchiveInfo {
+  runId: string;
+  /** Path of the archived replay bundle (`archives/<runId>.bundle.json`). */
+  path: string;
+  eventCount: number;
+  bundleHash: string;
+  /** True when the live run directory was removed after archiving. */
+  removed: boolean;
+}
+
 export interface StoreOptions {
   /** Max wait for a per-run append lock before failing closed. Default 5000. */
   lockTimeoutMs?: number;
@@ -45,6 +55,7 @@ export class LedgerStore {
     this.lockStaleMs = opts.lockStaleMs ?? 30_000;
     mkdirSync(join(root, "runs"), { recursive: true });
     mkdirSync(join(root, "approvals"), { recursive: true });
+    mkdirSync(join(root, "archives"), { recursive: true });
   }
 
   /**
@@ -304,5 +315,66 @@ export class LedgerStore {
     const check = this.verify(runId);
     if (!check.ok) throw new Error(`imported run failed verification: ${check.reason}`);
     return meta;
+  }
+
+  // ---- archival / compaction (ROADMAP 0.3) ----
+
+  private archivePath(runId: string): string {
+    if (!/^[A-Za-z0-9._-]+$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
+    return join(this.root, "archives", `${runId}.bundle.json`);
+  }
+
+  /**
+   * Archive a finished run into `archives/<runId>.bundle.json` (a normal
+   * replay bundle, so `import`/`restoreArchive` bring it back verbatim).
+   * Fail-closed throughout: a running run is refused (pass `force` to
+   * override), an unverified chain is refused by exportBundle, an existing
+   * archive is never overwritten, and with `remove: true` the live run
+   * directory is deleted only after the bundle is written atomically and
+   * re-read with its bundleHash re-checked — all under the per-run append
+   * lock, so no concurrent append can slip between export and removal.
+   */
+  archiveRun(runId: string, opts: { remove?: boolean; force?: boolean } = {}): ArchiveInfo {
+    return this.withRunLock(runId, () => {
+      const meta = this.readMeta(runId);
+      if (meta.status === "running" && !opts.force) {
+        throw new Error(`refusing to archive running run ${runId} (pass force to override)`);
+      }
+      const path = this.archivePath(runId);
+      if (existsSync(path)) throw new Error(`archive already exists: ${path} (refusing to overwrite)`);
+      const bundle = this.exportBundle(runId); // verifies the chain first
+      const tmp = `${path}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+      writeFileSync(tmp, JSON.stringify(bundle, null, 2) + "\n");
+      renameSync(tmp, path); // atomic publish; a crash never leaves a torn archive
+      const reread = JSON.parse(readFileSync(path, "utf8")) as ReplayBundle;
+      if (hashValue({ meta: reread.meta, events: reread.events }) !== reread.bundleHash) {
+        throw new Error(`archive ${path} failed bundle-hash re-check; live run kept`);
+      }
+      if (opts.remove) rmSync(this.runDir(runId), { recursive: true, force: true });
+      return { runId, path, eventCount: bundle.events.length, bundleHash: bundle.bundleHash, removed: !!opts.remove };
+    });
+  }
+
+  listArchives(): ArchiveInfo[] {
+    const dir = join(this.root, "archives");
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".bundle.json"))
+      .sort()
+      .map((f) => {
+        const bundle = JSON.parse(readFileSync(join(dir, f), "utf8")) as ReplayBundle;
+        return {
+          runId: bundle.meta.runId, path: join(dir, f),
+          eventCount: bundle.events.length, bundleHash: bundle.bundleHash,
+          removed: !existsSync(join(this.root, "runs", bundle.meta.runId, "meta.json")),
+        };
+      });
+  }
+
+  /** Bring an archived run back into the live store (chain re-verified). */
+  restoreArchive(runId: string, opts: { asRunId?: string } = {}): RunMeta {
+    const path = this.archivePath(runId);
+    if (!existsSync(path)) throw new Error(`archive not found: ${runId}`);
+    return this.importBundle(JSON.parse(readFileSync(path, "utf8")) as ReplayBundle, opts);
   }
 }

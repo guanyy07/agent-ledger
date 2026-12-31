@@ -1,4 +1,4 @@
-export { LedgerStore, newRunId, eventHash, type StoreOptions } from "./store.js";
+export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo } from "./store.js";
 export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, PolicyEngine, resolveArgPath, matchArg } from "./policy.js";
 export { wrapFetch, detectProvider, splitSseChunks } from "./fetch.js";
 export type { WrapFetchOptions } from "./fetch.js";

@@ -82,6 +82,7 @@ agent-ledger fork <runId> [--at N] [--name X]
 agent-ledger resume <runId>
 agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
 agent-ledger export <runId> <file> | import <file> [--as ID]
+agent-ledger archive <runId> [--remove] | archives | restore <runId> [--as ID]
 agent-ledger approvals | approve <id> | deny <id>
 agent-ledger policy check <tool> [argsJson] [--policy file]
 agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>

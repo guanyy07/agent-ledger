@@ -28,6 +28,9 @@ Usage:
   agent-ledger bisect <a> <b>            first drifting checkpoint (recorded runs)
   agent-ledger diff-bundle <base.json> <cand.json> [--md] [--fail-on ...]
   agent-ledger export <runId> <file>     export a replay bundle
+  agent-ledger archive <runId> [--remove] [--force]   archive a finished run to archives/
+  agent-ledger archives                  list archived runs
+  agent-ledger restore <runId> [--as ID] restore an archived run
   agent-ledger import <file> [--as ID]   import a replay bundle
   agent-ledger approvals                 list approval queue
   agent-ledger approve <id> | deny <id>
@@ -173,6 +176,27 @@ async function main(argv: string[]): Promise<number> {
       const bundle = JSON.parse(readFileSync(args[0], "utf8")) as ReplayBundle;
       const meta = store.importBundle(bundle, { asRunId: flag(args, "--as") });
       console.log(`imported as ${meta.runId} (${meta.eventCount} events, chain verified)`);
+      return 0;
+    }
+
+    case "archive": {
+      if (!args[0]) { console.error("usage: archive <runId> [--remove] [--force]"); return 2; }
+      const info = store.archiveRun(args[0], { remove: args.includes("--remove"), force: args.includes("--force") });
+      console.log(`archived ${info.runId} (${info.eventCount} events) -> ${info.path}${info.removed ? " (live run removed)" : ""}`);
+      return 0;
+    }
+
+    case "archives": {
+      for (const a of store.listArchives()) {
+        console.log(`${a.runId}  ${String(a.eventCount).padStart(4)} events  ${a.removed ? "archived-only" : "also live"}  ${a.path}`);
+      }
+      return 0;
+    }
+
+    case "restore": {
+      if (!args[0]) { console.error("usage: restore <runId> [--as ID]"); return 2; }
+      const meta = store.restoreArchive(args[0], { asRunId: flag(args, "--as") });
+      console.log(`restored as ${meta.runId} (${meta.eventCount} events, chain verified)`);
       return 0;
     }
 
