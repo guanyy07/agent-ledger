@@ -65,9 +65,18 @@
       add/list/remove/revoke`; signing refuses tampered chains; verification
       distinguishes valid / valid-but-untrusted / mismatch / revoked /
       invalid; attestations embed in bundles without changing bundleHash)
-- [ ] Run oracle & auto-bisect: structured invariants
-      (good | bad | indeterminate — never silently good) driving
-      replay/matrix/bisect judgement automatically.
+- [x] Run oracle & auto-bisect: structured invariants
+      (tool/event required-forbidden-max, sequence, data-match,
+      finished-ok, max tool errors / policy denials) judged
+      good | bad | indeterminate — never silently good (unfinished runs
+      and redaction-hidden evidence are indeterminate; empty specs and
+      unknown fields throw). `autoBisectOracle` binary-searches run
+      prefixes for the first bad event; fail is sticky by construction
+      (prohibitions scan the whole record, requirements are judged at
+      the first `run.finished`), so `bad` is monotone and the search is
+      sound. (`parseOracleSpec`/`evaluateOracle`/`autoBisectOracle` +
+      `oracle check|bisect --spec file [--md]`; chain verified first,
+      tampered runs refused; `oracleHash` pins the spec in reports)
 - [ ] Structured query & saved views over the SQLite index, feeding
       simulator traffic selection and console investigation.
 - [ ] Redaction profiles: versioned, fingerprinted redaction rules so

@@ -72,6 +72,14 @@
     "./simulate": {
       "import": "./dist/src/simulate.js",
       "types": "./dist/src/simulate.d.ts"
+    },
+    "./oracle": {
+      "import": "./dist/src/oracle.js",
+      "types": "./dist/src/oracle.d.ts"
+    },
+    "./attest": {
+      "import": "./dist/src/attest.js",
+      "types": "./dist/src/attest.d.ts"
     }
   },
   "files": [

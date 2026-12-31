@@ -11,6 +11,8 @@ export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, Po
 export { wrapFetch, detectProvider, splitSseChunks } from "./fetch.js";
 export type { WrapFetchOptions } from "./fetch.js";
 export { bisectRuns } from "./bisect.js";
+export { parseOracleSpec, evaluateOracle, autoBisectOracle, oracleHash, oracleToMarkdown, oracleBisectToMarkdown, isToolError, isPolicyDenial } from "./oracle.js";
+export type { OracleSpec, Invariant, InvariantType, InvariantResult, OracleReport, OracleVerdict, InvariantStatus, AutoBisectResult } from "./oracle.js";
 export type { BisectResult } from "./bisect.js";
 export { Recorder } from "./adapters.js";
 export type { Interceptor } from "./adapters.js";

@@ -1,6 +1,23 @@
 # Changelog
 
 ## [Unreleased]
+- Run oracle & auto-bisect (0.5 direction): `parseOracleSpec` /
+  `evaluateOracle` / `autoBisectOracle` / `oracleHash` /
+  `oracleToMarkdown` + `oracle check|bisect <runId> --spec file [--md]`
+  (also `./oracle` subpath export; `./attest` subpath export added — it
+  was missing while `./simulate` existed). Structured invariants
+  (tool/event required-forbidden-max, ordered `sequence`, `data-match`
+  with policy arg-matcher semantics, `finished-ok`, `max-tool-errors`,
+  `max-policy-denials`) judged per-invariant pass/fail/indeterminate and
+  overall good/bad/indeterminate — never silently good: unfinished runs
+  and redaction-hidden `data-match` evidence are indeterminate, empty
+  specs / unknown fields / duplicate ids throw. Auto-bisect finds the
+  first bad event prefix in O(log n) probes; fail is sticky by
+  construction (prohibitions scan the whole record, requirements are
+  judged at the first `run.finished` and post-finish appends do not
+  rescue them), making `bad` monotone over prefixes. CLI verifies the
+  hash chain first and refuses tampered runs; exit 0 only for `good`
+  (check) / not-bad-and-good (bisect). Tests 72 → 84.
 - Signed attestation & trust (0.5 direction): Ed25519 via Node built-in
   crypto, zero new dependencies. `generateKeyFiles` (private PEM 0600,
   refuse-overwrite, never printed/returned), `signRun`/`signBundle`

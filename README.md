@@ -89,6 +89,8 @@ agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
 agent-ledger approvals | approve <id> | deny <id>
 agent-ledger policy check <tool> [argsJson] [--policy file]
 agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json] [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
+agent-ledger oracle check <runId> --spec file [--md]   # good|bad|indeterminate, exit 0 only when good
+agent-ledger oracle bisect <runId> --spec file [--md]  # first event where the verdict turns bad
 agent-ledger attest keygen | sign <runId> [--policy file] [--out file]
 agent-ledger attest sign-bundle <bundle.json> [--attach --out file]
 agent-ledger attest verify <runId> <attestation.json> [--trust file] [--allow-untrusted]
@@ -209,6 +211,81 @@ is permanent (there is deliberately no un-revoke) and only as current as the
 trust store each verifier holds.
 
 
+## Run oracle & auto-bisect
+
+Diff and matrix tell you a run *changed*; an **oracle** tells you whether a
+run was *acceptable*. A spec is structured invariants over the record:
+
+```json
+{
+  "version": 1,
+  "name": "safe-refactor",
+  "invariants": [
+    { "id": "read-before-write", "type": "sequence", "tools": ["read_*", "write_*"] },
+    { "id": "no-shell", "type": "tool-forbidden", "tool": "*shell*" },
+    { "type": "tool-max-calls", "tool": "write_*", "max": 5 },
+    { "type": "data-match", "kind": "tool.call", "tool": "write_*",
+      "path": "$.args.path", "pattern": "\\.md$" },
+    { "type": "max-tool-errors", "max": 2 },
+    { "type": "max-policy-denials", "max": 0 },
+    { "type": "finished-ok" }
+  ]
+}
+```
+
+```bash
+agent-ledger oracle check <runId> --spec oracle.json --md   # exit 0 only when good
+agent-ledger oracle bisect <runId> --spec oracle.json       # first bad event, O(log n) probes
+```
+
+Invariant types: `tool-required` / `tool-forbidden` / `tool-max-calls`
+(tool globs), `event-required` / `event-forbidden` / `event-max` (event
+kind + optional tool glob), `sequence` (ordered subsequence of `tool.call`),
+`data-match` (exactly one of `equals` / `contains` / `pattern` / `exists`
+at a `$.path` into `event.data`, same matcher semantics as policy arg
+matchers), `finished-ok`, `max-tool-errors` (a `tool.result` with
+`data.denied === true`, `data.result.isError === true`, or a non-empty
+`data.result.error`), and `max-policy-denials` (`policy.decision` whose
+effective decision — `wouldDecision` in dry-run — is `deny`). Parsing is
+strict and fail-closed: unknown fields/types, duplicate ids, illegal
+kinds/numbers/regexes/paths, and empty `invariants` (vacuous truth is not a
+judgement) all throw. Ids are optional and auto-generated without colliding
+with explicit ones. Reports carry `oracleHash` (sha256 over the canonical
+spec) so a verdict can be pinned to exactly the spec that produced it —
+e.g. alongside an attestation — without changing the attestation payload.
+
+**Three states, never silently good.** Each invariant is
+`pass | fail | indeterminate`; the verdict is `bad` if any fail, else
+`indeterminate` if any is indeterminate, else `good`. An unfinished run
+cannot earn `good` from prohibitions it merely hasn't violated *yet*, and
+an unmet requirement on a running run is indeterminate, not failed. A
+`data-match` whose only candidate values were redacted before disk
+(`[REDACTED:…]`) is indeterminate even on a finished run — the evidence was
+hidden, so the oracle says so instead of guessing. (A spec of only
+already-satisfied requirements can pass on a running run; add `finished-ok`
+if completion itself is required.) `oracle check` verifies the hash chain
+first and refuses to judge a tampered run.
+
+**Auto-bisect** binary-searches the run's own prefixes for the first prefix
+whose verdict is `bad` — the exact event where things went wrong, offline.
+That is sound because `bad` is monotone over prefixes by construction:
+prohibitions scan the whole record (including anything appended after
+`run.finished`), so their violation counts only grow; requirements are
+judged on the window up to the first `run.finished`, so a requirement
+unmet at the finish fails there and later appends don't rescue it (the
+first bad prefix for a missing requirement is the `run.finished` event
+itself); `finished-ok` reads the first finish only. If the full run is not
+bad, bisect reports its verdict honestly instead of inventing a culprit.
+
+Where it fits: `simulate` asks what a *policy* would have done, `matrix` /
+`diff` / `bisect` compare runs against each other, and the oracle judges one
+run against *your* definition of acceptable — the automatic judgement those
+tools' outputs can feed into (a matrix of variants, each oracle-checked; a
+bisect between two runs, each side oracle-judged). **Boundary:** the oracle
+judges the record, not the real world. A forbidden call that was never
+recorded passes `tool-forbidden`; pair it with the proxy/policy layer and
+attestation if you need the record itself to be trustworthy.
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -245,7 +322,9 @@ tail, search, side-by-side diff), GitHub Action, CLI, multi-process append
 locking, archival/compaction, optional SQLite index, git + filesystem
 snapshot checkpoints, replay matrix, deterministic parallel tool-call
 fan-out, policy impact simulator, signed attestation & trust store
-(Ed25519 sign/verify, revocation, offline bundle verification), 72 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+(Ed25519 sign/verify, revocation, offline bundle verification),
+run oracle & auto-bisect (good|bad|indeterminate invariants, first-bad
+prefix by binary search), 84 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

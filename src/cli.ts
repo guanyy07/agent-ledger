@@ -11,6 +11,7 @@ import {
 import { bisectRuns } from "./bisect.js";
 import { diffRuns, diffToMarkdown } from "./diff.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
+import { autoBisectOracle, evaluateOracle, oracleBisectToMarkdown, oracleToMarkdown, parseOracleSpec } from "./oracle.js";
 import { McpProxy } from "./proxy.js";
 import { replayMatrix, matrixToMarkdown } from "./matrix.js";
 import { resumePlan } from "./replay.js";
@@ -41,6 +42,11 @@ Usage:
   agent-ledger resume <runId>            print the resume plan (JSON)
   agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
   agent-ledger bisect <a> <b>            first drifting checkpoint (recorded runs)
+  agent-ledger oracle check <runId> --spec file [--md]
+                     judge a run good|bad|indeterminate against oracle invariants
+                     (exit 0 only when good; chain verified first)
+  agent-ledger oracle bisect <runId> --spec file [--md]
+                     first event prefix where the oracle verdict turns bad
   agent-ledger diff-bundle <base.json> <cand.json> [--md] [--fail-on ...]
   agent-ledger export <runId> <file>     export a replay bundle
   agent-ledger archive <runId> [--remove] [--force]   archive a finished run to archives/
@@ -261,6 +267,41 @@ async function main(argv: string[]): Promise<number> {
       const result = bisectRuns(store.readEvents(a), store.readEvents(b), loadPolicy(args));
       console.log(JSON.stringify(result, null, 2));
       return result.identical ? 0 : 1;
+    }
+
+    case "oracle": {
+      const sub = args[0];
+      const rest = args.slice(1);
+      const specFile = flag(rest, "--spec");
+      const [runId] = positionals(rest, ["--spec"]);
+      const unknown = rest.filter((x) => x.startsWith("--") && x !== "--spec" && x !== "--md");
+      if ((sub !== "check" && sub !== "bisect") || !runId || !specFile || unknown.length > 0) {
+        console.error("usage: oracle check|bisect <runId> --spec file [--md]");
+        return 2;
+      }
+      let spec;
+      try {
+        spec = parseOracleSpec(readFileSync(specFile, "utf8"));
+      } catch (err) {
+        console.error(`oracle: bad spec ${specFile}: ${err instanceof Error ? err.message : String(err)}`);
+        return 2;
+      }
+      // Fail closed: never judge a tampered chain good (or bisect it).
+      const v = store.verify(runId);
+      if (!v.ok) {
+        console.error(`oracle ${sub}: run ${runId} failed verification (${v.reason ?? "hash chain broken"}); refusing to judge`);
+        return 1;
+      }
+      const events = store.readEvents(runId);
+      if (sub === "check") {
+        const report = evaluateOracle(events, spec);
+        console.log(rest.includes("--md") ? oracleToMarkdown(report) : JSON.stringify(report, null, 2));
+        return report.verdict === "good" ? 0 : 1;
+      }
+      const result = autoBisectOracle(events, spec);
+      console.log(rest.includes("--md") ? oracleBisectToMarkdown(result) : JSON.stringify(result, null, 2));
+      if (result.bad) return 1;
+      return result.verdict === "good" ? 0 : 1;
     }
 
     case "diff-bundle": {
