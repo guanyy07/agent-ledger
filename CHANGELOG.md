@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.3 + 0.4 — all ROADMAP boxes done, release pending)
+## [0.4.0] - Unreleased (0.3 + 0.4 — all ROADMAP boxes done; first npm publish pending Trusted Publishing setup)
 - Replay matrix (0.4): `replayMatrix`/`matrixToMarkdown` + `matrix` CLI
   (`label=runId` variants, `--md`, `--fail-on`). One baseline diffed
   against N recorded variants in one ranked table (score/fatal/warn/first

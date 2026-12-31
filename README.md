@@ -152,7 +152,8 @@ See [docs/architecture.md](docs/architecture.md),
 
 ## Status
 
-`0.2.0` published; 0.3 + 0.4 complete on `main`, release pending — ledger,
+`0.4.0` prepared on `main` (0.3 + 0.4 complete), first npm publish
+pending Trusted Publishing setup — ledger,
 MCP policy proxy (arg matchers / rate limits / dry-run), `wrapFetch` LLM
 recorder, fork/resume/diff/bisect, replay bundles, web console (SSE live
 tail, search, side-by-side diff), GitHub Action, CLI, multi-process append
