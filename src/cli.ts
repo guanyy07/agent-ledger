@@ -1,0 +1,210 @@
+#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+import { diffRuns, diffToMarkdown } from "./diff.js";
+import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
+import { McpProxy } from "./proxy.js";
+import { resumePlan } from "./replay.js";
+import { serveConsole } from "./server.js";
+import { LedgerStore } from "./store.js";
+import type { Policy, ReplayBundle } from "./types.js";
+
+/**
+ * agent-ledger CLI
+ * Exit codes: 0 ok · 1 drift/secrets/verification failure · 2 usage/IO error
+ */
+
+const HELP = `agent-ledger — local-first agent execution & replay platform
+
+Usage:
+  agent-ledger init                      create .agent-ledger/ + default policy file
+  agent-ledger demo                      record a fake agent run, fork it, diff it
+  agent-ledger list                      list runs
+  agent-ledger show <runId>              timeline + verify + resume plan
+  agent-ledger verify <runId>            verify the hash chain
+  agent-ledger fork <runId> [--at N] [--name X]
+  agent-ledger resume <runId>            print the resume plan (JSON)
+  agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
+  agent-ledger export <runId> <file>     export a replay bundle
+  agent-ledger import <file> [--as ID]   import a replay bundle
+  agent-ledger approvals                 list approval queue
+  agent-ledger approve <id> | deny <id>
+  agent-ledger policy check <tool> [argsJson] [--policy file]
+  agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
+  agent-ledger serve [--port 4317]       local web console (127.0.0.1)
+
+Environment: AGENT_LEDGER_HOME overrides the store root (default .agent-ledger).
+`;
+
+function flag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+function loadPolicy(args: string[]): Policy {
+  const file = flag(args, "--policy");
+  return file ? parsePolicy(readFileSync(file, "utf8")) : DEFAULT_POLICY;
+}
+
+async function main(argv: string[]): Promise<number> {
+  const [cmd, ...args] = argv;
+  const store = new LedgerStore();
+
+  switch (cmd) {
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(HELP);
+      return 0;
+
+    case "init": {
+      writeFileSync("agent-ledger.policy.json", JSON.stringify(DEFAULT_POLICY, null, 2) + "\n");
+      console.log(`store: ${store.root}/  policy: agent-ledger.policy.json`);
+      return 0;
+    }
+
+    case "demo": {
+      const meta = store.createRun("demo-agent", { source: "demo" });
+      const id = meta.runId;
+      store.append(id, "llm.request", { model: "demo-model", prompt: "summarize the repo and write notes.md" });
+      store.append(id, "tool.call", { args: { path: "README.md" } }, "read_file");
+      store.append(id, "tool.result", { result: { content: "# demo" } }, "read_file");
+      store.append(id, "checkpoint", { label: "after-read" });
+      store.append(id, "tool.call", { args: { path: "notes.md", content: "summary v1" } }, "write_file");
+      store.append(id, "tool.result", { result: { ok: true } }, "write_file");
+      store.append(id, "run.finished", { ok: true });
+      const fork = store.fork(id, 4, "demo-agent (fork: different write)");
+      store.append(fork.runId, "tool.call", { args: { path: "notes.md", content: "summary v2 — drifted" } }, "write_file");
+      store.append(fork.runId, "tool.result", { result: { ok: true } }, "write_file");
+      store.append(fork.runId, "run.finished", { ok: true });
+      console.log(`baseline: ${id}\nfork:     ${fork.runId}\n`);
+      console.log(diffToMarkdown(diffRuns(store.readEvents(id), store.readEvents(fork.runId))));
+      console.log(`console: agent-ledger serve   ·   verify: agent-ledger verify ${id}`);
+      return 0;
+    }
+
+    case "list": {
+      for (const r of store.listRuns()) {
+        console.log(`${r.runId}  ${r.status.padEnd(8)}  ${String(r.eventCount).padStart(4)} events  ${r.name}${r.parentRunId ? `  (fork of ${r.parentRunId} @${r.forkedAtSeq})` : ""}`);
+      }
+      return 0;
+    }
+
+    case "show": {
+      const id = args[0];
+      if (!id) { console.error("usage: show <runId>"); return 2; }
+      const meta = store.readMeta(id);
+      console.log(`${meta.name} (${meta.runId}) status=${meta.status} events=${meta.eventCount}`);
+      for (const e of store.readEvents(id)) {
+        console.log(`  #${e.seq} ${e.kind}${e.tool ? " " + e.tool : ""} ${JSON.stringify(e.data)} [${e.hash.slice(0, 8)}]`);
+      }
+      console.log("verify:", JSON.stringify(store.verify(id)));
+      console.log("resume:", JSON.stringify(resumePlan(store.readEvents(id)), null, 2));
+      return 0;
+    }
+
+    case "verify": {
+      if (!args[0]) { console.error("usage: verify <runId>"); return 2; }
+      const v = store.verify(args[0]);
+      console.log(JSON.stringify(v));
+      return v.ok ? 0 : 1;
+    }
+
+    case "fork": {
+      if (!args[0]) { console.error("usage: fork <runId> [--at N] [--name X]"); return 2; }
+      const at = flag(args, "--at");
+      const meta = store.fork(args[0], at !== undefined ? Number(at) : undefined, flag(args, "--name"));
+      console.log(meta.runId);
+      return 0;
+    }
+
+    case "resume": {
+      if (!args[0]) { console.error("usage: resume <runId>"); return 2; }
+      console.log(JSON.stringify(resumePlan(store.readEvents(args[0])), null, 2));
+      return 0;
+    }
+
+    case "diff": {
+      const [a, b] = args.filter((x) => !x.startsWith("--") && x !== flag(args, "--fail-on"));
+      if (!a || !b) { console.error("usage: diff <a> <b> [--md] [--fail-on fatal|warn|any]"); return 2; }
+      const diff = diffRuns(store.readEvents(a), store.readEvents(b));
+      console.log(args.includes("--md") ? diffToMarkdown(diff) : JSON.stringify(diff, null, 2));
+      const failOn = flag(args, "--fail-on") ?? "fatal";
+      if (failOn === "fatal" && diff.summary.fatal > 0) return 1;
+      if (failOn === "warn" && diff.summary.fatal + diff.summary.warn > 0) return 1;
+      if (failOn === "any" && !diff.identical) return 1;
+      return 0;
+    }
+
+    case "export": {
+      if (!args[0] || !args[1]) { console.error("usage: export <runId> <file>"); return 2; }
+      writeFileSync(args[1], JSON.stringify(store.exportBundle(args[0], loadPolicy(args)), null, 2) + "\n");
+      console.log(`exported ${args[0]} -> ${args[1]}`);
+      return 0;
+    }
+
+    case "import": {
+      if (!args[0]) { console.error("usage: import <file> [--as ID]"); return 2; }
+      const bundle = JSON.parse(readFileSync(args[0], "utf8")) as ReplayBundle;
+      const meta = store.importBundle(bundle, { asRunId: flag(args, "--as") });
+      console.log(`imported as ${meta.runId} (${meta.eventCount} events, chain verified)`);
+      return 0;
+    }
+
+    case "approvals": {
+      for (const a of store.listApprovals()) {
+        console.log(`${a.id}  ${a.status.padEnd(8)}  ${a.tool}  ${JSON.stringify(a.args)}  (${a.reason})`);
+      }
+      return 0;
+    }
+
+    case "approve":
+    case "deny": {
+      if (!args[0]) { console.error(`usage: ${cmd} <approvalId>`); return 2; }
+      const req = store.decideApproval(args[0], cmd === "approve", "cli");
+      console.log(`${req.id} ${req.status}`);
+      return 0;
+    }
+
+    case "policy": {
+      if (args[0] !== "check" || !args[1]) { console.error("usage: policy check <tool> [argsJson] [--policy file]"); return 2; }
+      const toolArgs = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) as Record<string, unknown> : {};
+      console.log(JSON.stringify(evaluatePolicy(loadPolicy(args), args[1], toolArgs), null, 2));
+      return 0;
+    }
+
+    case "proxy": {
+      const sep = args.indexOf("--");
+      if (sep < 0 || !args[sep + 1]) { console.error("usage: proxy [--policy file] [--name X] -- <mcp server command...>"); return 2; }
+      const meta = store.createRun(flag(args, "--name") ?? "mcp-proxy-session", { source: "proxy" });
+      console.error(`agent-ledger proxy: run ${meta.runId}, downstream: ${args.slice(sep + 1).join(" ")}`);
+      const proxy = new McpProxy({
+        store, runId: meta.runId, policy: loadPolicy(args),
+        command: args[sep + 1], args: args.slice(sep + 2),
+      });
+      const code = await proxy.waitExit();
+      store.append(meta.runId, "run.finished", { ok: code === 0, exitCode: code, stats: proxy.stats });
+      return code ?? 0;
+    }
+
+    case "serve": {
+      const port = Number(flag(args, "--port") ?? 4317);
+      const server = await serveConsole(store, port);
+      console.log(`agent-ledger console: http://127.0.0.1:${port}  (store: ${store.root})`);
+      await new Promise(() => { void server; }); // serve until killed
+      return 0;
+    }
+
+    default:
+      console.error(`unknown command: ${cmd}\n\n${HELP}`);
+      return 2;
+  }
+}
+
+main(process.argv.slice(2)).then(
+  (code) => { process.exitCode = code; },
+  (err: unknown) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 2;
+  },
+);

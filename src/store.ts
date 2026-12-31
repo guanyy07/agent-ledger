@@ -1,0 +1,251 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { canonical, hashValue, redact, sha256 } from "./hash.js";
+import type { ApprovalRequest, EventKind, LedgerEvent, Policy, ReplayBundle, RunMeta } from "./types.js";
+
+/**
+ * Zero-dependency, local-first event store.
+ *
+ * Layout (default root: `.agent-ledger/`):
+ *   runs/<runId>/meta.json       run metadata (rewritten atomically)
+ *   runs/<runId>/events.jsonl    append-only, hash-chained event log
+ *   approvals/<id>.json          pending/decided approval requests
+ *
+ * Why JSONL instead of SQLite for the MVP: the log is Git-reviewable,
+ * append-only by construction (WAL-like: one line = one commit), and needs
+ * no native dependency. The hash chain gives tamper evidence SQLite alone
+ * would not. A SQLite index can be layered on later without changing the
+ * format (see ROADMAP).
+ */
+
+export function newRunId(): string {
+  return `run_${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}_${randomBytes(4).toString("hex")}`;
+}
+
+export function eventHash(e: Omit<LedgerEvent, "hash">): string {
+  return sha256(canonical(e));
+}
+
+export class LedgerStore {
+  readonly root: string;
+
+  constructor(root = process.env.AGENT_LEDGER_HOME ?? ".agent-ledger") {
+    this.root = root;
+    mkdirSync(join(root, "runs"), { recursive: true });
+    mkdirSync(join(root, "approvals"), { recursive: true });
+  }
+
+  private runDir(runId: string): string {
+    if (!/^[A-Za-z0-9._-]+$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
+    return join(this.root, "runs", runId);
+  }
+
+  createRun(name: string, labels: Record<string, string> = {}, runId = newRunId()): RunMeta {
+    const dir = this.runDir(runId);
+    if (existsSync(dir)) throw new Error(`run already exists: ${runId}`);
+    mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    const meta: RunMeta = {
+      runId, name, status: "running", createdAt: now, updatedAt: now,
+      eventCount: 0, headHash: "genesis", labels,
+    };
+    writeFileSync(join(dir, "events.jsonl"), "");
+    this.writeMeta(meta);
+    this.append(runId, "run.started", { name, labels });
+    return this.readMeta(runId);
+  }
+
+  private writeMeta(meta: RunMeta): void {
+    const path = join(this.runDir(meta.runId), "meta.json");
+    const tmp = `${path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(meta, null, 2) + "\n");
+    renameSync(tmp, path); // atomic on POSIX & Windows (same volume)
+  }
+
+  readMeta(runId: string): RunMeta {
+    const path = join(this.runDir(runId), "meta.json");
+    if (!existsSync(path)) throw new Error(`run not found: ${runId}`);
+    return JSON.parse(readFileSync(path, "utf8")) as RunMeta;
+  }
+
+  listRuns(): RunMeta[] {
+    const dir = join(this.root, "runs");
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((d) => existsSync(join(dir, d, "meta.json")))
+      .map((d) => this.readMeta(d))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  readEvents(runId: string): LedgerEvent[] {
+    const path = join(this.runDir(runId), "events.jsonl");
+    if (!existsSync(path)) throw new Error(`run not found: ${runId}`);
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .filter((l) => l.trim().length > 0)
+      .map((l, i) => {
+        try { return JSON.parse(l) as LedgerEvent; }
+        catch { throw new Error(`corrupt event log ${runId} line ${i + 1}`); }
+      });
+  }
+
+  /**
+   * Append one event. Payload is redacted first — secrets never land on
+   * disk. The append is a single write of one line (the WAL unit).
+   */
+  append(runId: string, kind: EventKind, data: Record<string, unknown> = {}, tool?: string): LedgerEvent {
+    const meta = this.readMeta(runId);
+    const base: Omit<LedgerEvent, "hash"> = {
+      seq: meta.eventCount,
+      runId,
+      kind,
+      ts: new Date().toISOString(),
+      ...(tool ? { tool } : {}),
+      data: redact(data) as Record<string, unknown>,
+      prevHash: meta.headHash,
+    };
+    const event: LedgerEvent = { ...base, hash: eventHash(base) };
+    appendFileSync(join(this.runDir(runId), "events.jsonl"), JSON.stringify(event) + "\n");
+    meta.eventCount += 1;
+    meta.headHash = event.hash;
+    meta.updatedAt = event.ts;
+    if (kind === "run.finished") meta.status = data.ok === false ? "failed" : "finished";
+    this.writeMeta(meta);
+    return event;
+  }
+
+  /** Recompute the whole hash chain. Returns the first bad seq, if any. */
+  verify(runId: string): { ok: boolean; events: number; badSeq?: number; reason?: string } {
+    const events = this.readEvents(runId);
+    let prev = "genesis";
+    for (const e of events) {
+      if (e.prevHash !== prev) return { ok: false, events: events.length, badSeq: e.seq, reason: "prevHash mismatch" };
+      const { hash, ...rest } = e;
+      if (eventHash(rest) !== hash) return { ok: false, events: events.length, badSeq: e.seq, reason: "hash mismatch (tampered or corrupted)" };
+      prev = hash;
+    }
+    const meta = this.readMeta(runId);
+    if (meta.headHash !== prev) return { ok: false, events: events.length, reason: "meta headHash does not match log head" };
+    if (meta.eventCount !== events.length) return { ok: false, events: events.length, reason: "meta eventCount does not match log length" };
+    return { ok: true, events: events.length };
+  }
+
+  /**
+   * Fork a run at `atSeq` (inclusive): the new run starts as an exact copy
+   * of the parent's events up to that point, then diverges. This is the
+   * "resume from checkpoint with a different prompt/model/policy" primitive.
+   */
+  fork(runId: string, atSeq?: number, name?: string): RunMeta {
+    const parent = this.readMeta(runId);
+    const events = this.readEvents(runId);
+    const cut = atSeq ?? events.length - 1;
+    if (cut < 0 || cut >= events.length) throw new Error(`fork seq ${cut} out of range 0..${events.length - 1}`);
+    const childId = newRunId();
+    const dir = this.runDir(childId);
+    mkdirSync(dir, { recursive: true });
+    const kept = events.slice(0, cut + 1).map((e) => ({ ...e, runId: childId }));
+    // Re-chain: runId changed, so hashes must be recomputed honestly rather
+    // than copied — provenance is recorded in meta + fork.created instead.
+    let prev = "genesis";
+    for (const e of kept) {
+      e.prevHash = prev;
+      const { hash: _old, ...rest } = e;
+      e.hash = eventHash(rest);
+      prev = e.hash;
+    }
+    writeFileSync(join(dir, "events.jsonl"), kept.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    const now = new Date().toISOString();
+    const meta: RunMeta = {
+      runId: childId,
+      name: name ?? `${parent.name} (fork @${cut})`,
+      status: "forked",
+      createdAt: now, updatedAt: now,
+      parentRunId: runId, forkedAtSeq: cut,
+      eventCount: kept.length, headHash: prev,
+      labels: { ...parent.labels },
+    };
+    this.writeMeta(meta);
+    this.append(childId, "fork.created", { parentRunId: runId, forkedAtSeq: cut });
+    return this.readMeta(childId);
+  }
+
+  // ---- approvals (file queue shared by proxy, CLI and web console) ----
+
+  createApproval(req: Omit<ApprovalRequest, "status" | "requestedAt">): ApprovalRequest {
+    const full: ApprovalRequest = {
+      ...req, args: redact(req.args) as Record<string, unknown>,
+      status: "pending", requestedAt: new Date().toISOString(),
+    };
+    writeFileSync(join(this.root, "approvals", `${full.id}.json`), JSON.stringify(full, null, 2) + "\n");
+    return full;
+  }
+
+  listApprovals(status?: ApprovalRequest["status"]): ApprovalRequest[] {
+    const dir = join(this.root, "approvals");
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as ApprovalRequest)
+      .filter((a) => !status || a.status === status)
+      .sort((a, b) => a.requestedAt.localeCompare(b.requestedAt));
+  }
+
+  decideApproval(id: string, granted: boolean, decidedBy = "cli"): ApprovalRequest {
+    const path = join(this.root, "approvals", `${id}.json`);
+    if (!existsSync(path)) throw new Error(`approval not found: ${id}`);
+    const req = JSON.parse(readFileSync(path, "utf8")) as ApprovalRequest;
+    if (req.status !== "pending") throw new Error(`approval ${id} already ${req.status}`);
+    req.status = granted ? "granted" : "denied";
+    req.decidedAt = new Date().toISOString();
+    req.decidedBy = decidedBy;
+    writeFileSync(path, JSON.stringify(req, null, 2) + "\n");
+    if (existsSync(join(this.runDir(req.runId), "meta.json"))) {
+      this.append(req.runId, granted ? "approval.granted" : "approval.denied",
+        { approvalId: id, decidedBy }, req.tool);
+    }
+    return req;
+  }
+
+  // ---- replay bundles ----
+
+  exportBundle(runId: string, policy?: Policy): ReplayBundle {
+    const meta = this.readMeta(runId);
+    const events = this.readEvents(runId);
+    const check = this.verify(runId);
+    if (!check.ok) throw new Error(`refusing to export unverified run: ${check.reason}`);
+    return {
+      format: "agent-ledger/replay-bundle",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      meta, events, ...(policy ? { policy } : {}),
+      bundleHash: hashValue({ meta, events }),
+    };
+  }
+
+  importBundle(bundle: ReplayBundle, opts: { asRunId?: string } = {}): RunMeta {
+    if (bundle.format !== "agent-ledger/replay-bundle" || bundle.version !== 1) {
+      throw new Error("unsupported bundle format/version");
+    }
+    if (hashValue({ meta: bundle.meta, events: bundle.events }) !== bundle.bundleHash) {
+      throw new Error("bundle hash mismatch — bundle was modified after export");
+    }
+    const runId = opts.asRunId ?? bundle.meta.runId;
+    const dir = this.runDir(runId);
+    if (existsSync(join(dir, "meta.json"))) throw new Error(`run already exists: ${runId} (pass asRunId to import under a new id)`);
+    mkdirSync(dir, { recursive: true });
+    const events = bundle.events.map((e) => ({ ...e, runId }));
+    let prev = "genesis";
+    for (const e of events) {
+      e.prevHash = prev;
+      const { hash: _old, ...rest } = e;
+      e.hash = eventHash(rest);
+      prev = e.hash;
+    }
+    writeFileSync(join(dir, "events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n") + (events.length ? "\n" : ""));
+    const meta: RunMeta = { ...bundle.meta, runId, eventCount: events.length, headHash: prev };
+    this.writeMeta(meta);
+    const check = this.verify(runId);
+    if (!check.ok) throw new Error(`imported run failed verification: ${check.reason}`);
+    return meta;
+  }
+}
