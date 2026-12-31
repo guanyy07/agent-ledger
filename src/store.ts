@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, redact, sha256 } from "./hash.js";
-import { captureFsSnapshot, captureGitSnapshot, compareFsSnapshot, compareGitSnapshot, parseFsSnapshot, parseGitSnapshot, type FsSnapshot, type FsSnapshotCheck, type GitSnapshot, type SnapshotCheck } from "./snapshot.js";
+import { captureFsSnapshot, captureGitSnapshot, compareFsSnapshot, compareGitSnapshot, materializeGitSnapshot, parseFsSnapshot, parseGitSnapshot, type FsSnapshot, type FsSnapshotCheck, type GitSnapshot, type MaterializeResult, type SnapshotCheck } from "./snapshot.js";
 import type { ApprovalRequest, EventKind, LedgerEvent, Policy, ReplayBundle, RunMeta } from "./types.js";
 
 /**
@@ -45,6 +45,11 @@ export interface ForkOptions {
   /** Fail closed (no fork created) when the worktree does not match the
    *  recorded snapshot, or when no snapshot was recorded. Requires cwd. */
   requireSnapshotMatch?: boolean;
+  /** Check out the recorded snapshot commit into this separate directory
+   *  (never the live worktree) before forking. Requires cwd (the repo);
+   *  fails closed — no fork, no checkout — when no snapshot was recorded
+   *  at/before the fork point or the target is unusable. */
+  materializeDir?: string;
 }
 
 export interface StoreOptions {
@@ -274,6 +279,17 @@ export class LedgerStore {
     return compareGitSnapshot(recorded.snapshot, captureGitSnapshot(cwd));
   }
 
+  /** Check out the latest recorded snapshot commit at/before `atSeq` into a
+   *  separate directory (see materializeGitSnapshot). Fail-closed when no
+   *  snapshot was recorded. */
+  materializeSnapshot(runId: string, repoDir: string, targetDir: string, atSeq?: number): MaterializeResult & { seq: number } {
+    const recorded = this.recordedSnapshot(runId, atSeq);
+    if (!recorded) {
+      throw new Error("refusing to materialise: no git snapshot checkpoint recorded at/before the fork point (fail-closed)");
+    }
+    return { seq: recorded.seq, ...materializeGitSnapshot(recorded.snapshot, { repoDir, targetDir }) };
+  }
+
   fork(runId: string, atSeq?: number, name?: string, opts: ForkOptions = {}): RunMeta {
     const parent = this.readMeta(runId);
     const events = this.readEvents(runId);
@@ -286,6 +302,16 @@ export class LedgerStore {
     const snapshotCheck = opts.cwd ? this.snapshotCheck(runId, opts.cwd, cut) : undefined;
     if (opts.requireSnapshotMatch && !snapshotCheck?.matches) {
       throw new Error(`refusing to fork: worktree does not match recorded snapshot (${snapshotCheck?.reasons.join("; ")})`);
+    }
+    // Materialise before the child exists: a failure here creates nothing.
+    let materialized: MaterializeResult | undefined;
+    if (opts.materializeDir) {
+      if (!opts.cwd) throw new Error("materializeDir requires cwd (the source repo; fail-closed)");
+      const recorded = this.recordedSnapshot(runId, cut);
+      if (!recorded) {
+        throw new Error("refusing to materialise: no git snapshot checkpoint recorded at/before the fork point (fail-closed, no fork created)");
+      }
+      materialized = materializeGitSnapshot(recorded.snapshot, { repoDir: opts.cwd, targetDir: opts.materializeDir });
     }
     const childId = newRunId();
     const dir = this.runDir(childId);
@@ -317,6 +343,10 @@ export class LedgerStore {
       parentRunId: runId, forkedAtSeq: cut,
       ...(snapshotCheck ? { gitSnapshotCheck: {
         status: snapshotCheck.status, matches: snapshotCheck.matches, reasons: snapshotCheck.reasons,
+      } } : {}),
+      ...(materialized ? { materializedWorktree: {
+        path: materialized.targetDir, head: materialized.head,
+        recordedDirty: materialized.recordedDirty, warnings: materialized.warnings,
       } } : {}),
     });
     return this.readMeta(childId);

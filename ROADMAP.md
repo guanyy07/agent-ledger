@@ -51,8 +51,12 @@
       `callFanOut`, orphan results reported and never served)
 
 ## Later
-- [ ] Fork worktree materialisation: check out the recorded snapshot into a
-      *separate* directory (never overwrite the live worktree)
+- [x] Fork worktree materialisation: `fork --materialize DIR` /
+      `materializeGitSnapshot` check the recorded commit out into a
+      *separate* directory (`git worktree add --detach`, never the live
+      worktree; non-empty/overlapping targets and missing commits fail
+      closed; dirty snapshots warn that uncommitted changes, recorded as
+      hashes only, are not restored)
 - [x] Filesystem (non-git) snapshot checkpoints: deterministic tree hash
       (sorted walk, `.git`/`node_modules` excluded by default, symlinks
       hashed by target and never followed, file/byte bounds fail closed);

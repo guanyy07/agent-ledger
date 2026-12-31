@@ -1,11 +1,18 @@
 # Changelog
 
 ## [0.4.0] - Unreleased (0.3 + 0.4 — all ROADMAP boxes done; first npm publish pending Trusted Publishing setup)
+- Fork worktree materialisation: `materializeGitSnapshot` /
+  `store.materializeSnapshot` + `fork --materialize DIR` check the
+  recorded snapshot commit out into a separate directory
+  (`git worktree add --detach`); the live worktree is never touched,
+  non-empty/overlapping targets and missing commits fail closed (no
+  fork created), and a dirty recorded snapshot warns that uncommitted
+  changes (hashes only) are not restored. 53 tests.
 - Filesystem snapshot checkpoints: `captureFsSnapshot`/`verifyFsSnapshot`
   + `checkpoint --fs-dir` / `snapshot --fs`. Deterministic tree hash for
   non-git directories (hash + counts only, no contents/paths;
   `.git`/`node_modules` excluded by default; symlinks hashed by target,
-  never followed; entry/byte bounds fail closed). 48 tests.
+  never followed; entry/byte bounds fail closed).
 - Replay matrix (0.4): `replayMatrix`/`matrixToMarkdown` + `matrix` CLI
   (`label=runId` variants, `--md`, `--fail-on`). One baseline diffed
   against N recorded variants in one ranked table (score/fatal/warn/first

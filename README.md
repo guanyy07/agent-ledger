@@ -78,7 +78,7 @@ Every call, decision, approval and result lands in the run ledger.
 
 ```
 agent-ledger init | demo | list | show <runId> | verify <runId>
-agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]
+agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot] [--materialize DIR]
 agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR] | snapshot [DIR] [--fs]
 agent-ledger matrix <baseline> <label=runId...> [--md] [--fail-on fatal|warn|any]
 agent-ledger resume <runId>
@@ -122,7 +122,11 @@ and pin a checkpoint to the worktree it ran against:
 `agent-ledger checkpoint <runId> --git-dir .` records HEAD + a dirty-state
 hash (no contents, no paths); `fork --git-dir . --require-snapshot` then
 refuses to fork if the tree no longer matches. The worktree itself is
-never modified. Non-git trees work too: `checkpoint --fs-dir DIR` records
+never modified — to resume from the recorded code, `fork --git-dir .
+--materialize ../fork-wt` checks the recorded commit out into a *separate*
+directory (`git worktree add --detach`; refuses non-empty/overlapping
+targets; a dirty snapshot materialises as the clean commit with an
+explicit warning, since only hashes of uncommitted changes were recorded). Non-git trees work too: `checkpoint --fs-dir DIR` records
 a deterministic tree hash (`.git`/`node_modules` excluded by default,
 symlinks hashed by target and never followed, bounded and fail-closed).
 
@@ -161,7 +165,7 @@ recorder, fork/resume/diff/bisect, replay bundles, web console (SSE live
 tail, search, side-by-side diff), GitHub Action, CLI, multi-process append
 locking, archival/compaction, optional SQLite index, git + filesystem
 snapshot checkpoints, replay matrix, deterministic parallel tool-call
-fan-out, 48 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+fan-out, 53 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

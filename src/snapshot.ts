@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, openSync, readdirSync, readSync, readlinkSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, readlinkSync, realpathSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import { canonical, sha256 } from "./hash.js";
 
 /**
@@ -160,6 +160,69 @@ export function compareGitSnapshot(recorded: GitSnapshot, current: GitSnapshot):
 /** Capture the current snapshot and compare it with a recorded one. */
 export function verifyGitSnapshot(recorded: unknown, cwd = process.cwd()): SnapshotCheck {
   return compareGitSnapshot(parseGitSnapshot(recorded), captureGitSnapshot(cwd));
+}
+
+export interface MaterializeResult {
+  /** Absolute path of the new checkout. */
+  targetDir: string;
+  /** Recorded commit now checked out (detached HEAD) in `targetDir`. */
+  head: string;
+  /** True when the recorded snapshot had uncommitted changes (see warnings). */
+  recordedDirty: boolean;
+  warnings: string[];
+}
+
+function isInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== "..";
+}
+
+/**
+ * Materialise a recorded git snapshot as a *separate* checkout
+ * (`git worktree add --detach`) so a fork can resume from the code the
+ * agent actually saw. The live worktree is never touched: the target must
+ * be outside the source repo (and not contain it), must not already hold
+ * anything, and the recorded commit must exist locally — anything else
+ * fails closed before a checkout is created. Only the recorded commit is
+ * restored; uncommitted changes were recorded as hashes only, so a dirty
+ * snapshot materialises as the clean commit plus an explicit warning.
+ * Remove the checkout later with `git worktree remove <targetDir>`.
+ */
+export function materializeGitSnapshot(
+  recorded: unknown,
+  opts: { repoDir: string; targetDir: string },
+): MaterializeResult {
+  const snap = parseGitSnapshot(recorded);
+  const root = realpathSync(git(opts.repoDir, ["rev-parse", "--show-toplevel"]).trim());
+  const target = resolve(opts.targetDir);
+  if (target === root || isInside(root, target) || isInside(target, root)) {
+    throw new Error(`refusing to materialise into ${target}: it overlaps the live worktree ${root} (materialisation is always a separate directory)`);
+  }
+  if (existsSync(target)) {
+    const st = lstatSync(target);
+    if (!st.isDirectory() || readdirSync(target).length > 0) {
+      throw new Error(`refusing to materialise into ${target}: target exists and is not an empty directory`);
+    }
+  }
+  try {
+    git(root, ["cat-file", "-e", `${snap.head}^{commit}`]);
+  } catch {
+    throw new Error(`recorded commit ${snap.head.slice(0, 12)} is not present in ${root} (fetch it first; fail-closed, nothing created)`);
+  }
+  git(root, ["worktree", "add", "--detach", target, snap.head]);
+  const checkedOut = git(target, ["rev-parse", "HEAD"]).trim();
+  if (checkedOut !== snap.head) {
+    try { git(root, ["worktree", "remove", "--force", target]); } catch { /* report the mismatch below */ }
+    throw new Error(`materialised checkout HEAD ${checkedOut.slice(0, 12)} != recorded ${snap.head.slice(0, 12)}; checkout removed`);
+  }
+  const warnings: string[] = [];
+  if (snap.dirty) {
+    warnings.push(
+      `recorded snapshot was dirty (${snap.changedFiles} changed file(s)); only hashes were recorded, ` +
+      `so uncommitted changes are NOT restored — ${target} is the clean recorded commit`,
+    );
+  }
+  return { targetDir: target, head: snap.head, recordedDirty: snap.dirty, warnings };
 }
 
 /**

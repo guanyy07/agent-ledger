@@ -25,7 +25,7 @@ Usage:
   agent-ledger list                      list runs
   agent-ledger show <runId>              timeline + verify + resume plan
   agent-ledger verify <runId>            verify the hash chain
-  agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]
+  agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot] [--materialize DIR]
   agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR]  record checkpoint (+ git/fs snapshot)
   agent-ledger snapshot [DIR] [--fs]     print git snapshot as JSON (--fs: filesystem tree hash)
   agent-ledger matrix <baseline> <label=runId|runId...> [--md] [--fail-on fatal|warn|any]
@@ -127,13 +127,24 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "fork": {
-      if (!args[0]) { console.error("usage: fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]"); return 2; }
+      if (!args[0]) { console.error("usage: fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot] [--materialize DIR]"); return 2; }
       const at = flag(args, "--at");
+      const materializeDir = flag(args, "--materialize");
       const meta = store.fork(args[0], at !== undefined ? Number(at) : undefined, flag(args, "--name"), {
         cwd: flag(args, "--git-dir"),
         requireSnapshotMatch: args.includes("--require-snapshot"),
+        materializeDir,
       });
       console.log(meta.runId);
+      if (materializeDir) {
+        const events = store.readEvents(meta.runId);
+        const wt = events[events.length - 1]?.data.materializedWorktree as
+          { path: string; head: string; warnings: string[] } | undefined;
+        if (wt) {
+          console.log(`worktree: ${wt.path} @ ${wt.head.slice(0, 12)} (detached; remove with: git worktree remove ${wt.path})`);
+          for (const w of wt.warnings) console.error(`warning: ${w}`);
+        }
+      }
       return 0;
     }
 
