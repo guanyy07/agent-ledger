@@ -1,6 +1,22 @@
 # Changelog
 
 ## [Unreleased]
+- Signed attestation & trust (0.5 direction): Ed25519 via Node built-in
+  crypto, zero new dependencies. `generateKeyFiles` (private PEM 0600,
+  refuse-overwrite, never printed/returned), `signRun`/`signBundle`
+  (hash chain / bundle integrity verified first — tampered targets refused;
+  versioned canonical-JSON payload with runId, head hash, event count,
+  policy hash or explicit null, signedAt, full-fingerprint keyId, signer),
+  `verifyRunAttestation`/`verifyAttestationAgainstBundle`/
+  `verifyBundleAttestations` distinguishing valid / valid-but-untrusted /
+  mismatch / revoked / invalid (only valid is ok), and a strictly-parsed
+  local trust store (`addTrustedKey`/`removeTrustedKey`/`revokeKey`,
+  permanent revocation, tampered stores rejected). Attestations embed in
+  replay bundles (`attachAttestation`) without changing `bundleHash`, so
+  older builds still import them; the attestation policyHash binds the
+  bundle's embedded policy, which bundleHash does not cover. CLI:
+  `attest keygen|sign|sign-bundle|verify|verify-bundle`, `trust
+  add|list|remove|revoke`. No key custody/KMS. Tests 60 → 72.
 - Policy Impact Simulator (0.5 direction): `simulatePolicy` /
   `simulationToMarkdown` + `policy simulate [--baseline-policy old.json]
   [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]`. Replays a

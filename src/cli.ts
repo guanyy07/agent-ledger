@@ -1,5 +1,13 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  addTrustedKey, attachAttestation, generateKeyFiles, keyIdForPublicKey, loadPrivateKey, loadPublicKey,
+  loadTrustStore, parseAttestation, removeTrustedKey, resolveKeyId, revokeKey,
+  saveTrustStore, shortKeyId, signBundle, signRun, trustStatus,
+  verifyAttestationAgainstBundle, verifyBundleAttestations, verifyRunAttestation,
+  type AttestationResult,
+} from "./attest.js";
 import { bisectRuns } from "./bisect.js";
 import { diffRuns, diffToMarkdown } from "./diff.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
@@ -49,6 +57,23 @@ Usage:
   agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json]
                      [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
                      what-if: candidate policy over recorded history (default: all runs)
+  agent-ledger attest keygen [--private file] [--public file]
+                     generate an Ed25519 signing key (private key 0600, never overwritten)
+  agent-ledger attest sign <runId> [--key private.pem] [--policy file]
+                     [--signer name] [--out attestation.json]
+  agent-ledger attest sign-bundle <bundle.json> [--key private.pem]
+                     [--signer name] [--out file] [--attach]
+                     (--attach embeds the attestation in the bundle written to --out)
+  agent-ledger attest verify <runId> <attestation.json> [--trust file]
+                     [--public-key file] [--policy file] [--allow-untrusted]
+  agent-ledger attest verify-bundle <bundle.json> [attestation.json]
+                     [--trust file] [--public-key file] [--allow-untrusted]
+                     (no attestation file: verify the bundle's embedded attestations)
+  agent-ledger trust add <publicKey.pem> [--label name] [--trust file]
+  agent-ledger trust list [--trust file]
+  agent-ledger trust remove <keyId|prefix> [--trust file]
+  agent-ledger trust revoke <keyId|prefix> [--reason text] [--trust file]
+  agent-ledger trust revoke --public-key <file> [--reason text] [--trust file]
   agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
   agent-ledger serve [--port 4317]       local web console (127.0.0.1)
 
@@ -63,6 +88,28 @@ function flag(args: string[], name: string): string | undefined {
 function loadPolicy(args: string[]): Policy {
   const file = flag(args, "--policy");
   return file ? parsePolicy(readFileSync(file, "utf8")) : DEFAULT_POLICY;
+}
+
+/** Positional args, skipping `--flag value` pairs named in valueFlags. */
+function positionals(args: string[], valueFlags: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (valueFlags.includes(args[i])) { i++; continue; }
+    if (!args[i].startsWith("--")) out.push(args[i]);
+  }
+  return out;
+}
+
+function printAttestationResult(r: AttestationResult): void {
+  console.log(JSON.stringify(r, null, 2));
+  for (const w of r.warnings) console.error(`warning: ${w}`);
+}
+
+/** 0 only for `valid` (or valid-but-untrusted with --allow-untrusted). */
+function attestationExitCode(results: AttestationResult[], allowUntrusted: boolean): number {
+  const ok = results.length > 0 && results.every(
+    (r) => r.ok || (allowUntrusted && r.status === "valid-but-untrusted"));
+  return ok ? 0 : 1;
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -352,6 +399,173 @@ async function main(argv: string[]): Promise<number> {
       const toolArgs = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) as Record<string, unknown> : {};
       console.log(JSON.stringify(evaluatePolicy(loadPolicy(args), args[1], toolArgs), null, 2));
       return 0;
+    }
+
+
+    case "attest": {
+      const sub = args[0];
+      const rest = args.slice(1);
+      const defaultPrivate = join(store.root, "keys", "ed25519-private.pem");
+      const defaultPublic = join(store.root, "keys", "ed25519-public.pem");
+      const defaultTrust = join(store.root, "trust.json");
+      const trustPath = flag(rest, "--trust") ?? defaultTrust;
+      // Only consult a trust store the user named, or the default one when it
+      // exists — otherwise verification honestly reports valid-but-untrusted.
+      const trustStore = flag(rest, "--trust") || existsSync(defaultTrust)
+        ? loadTrustStore(trustPath) : undefined;
+      const pinned = flag(rest, "--public-key") ? loadPublicKey(flag(rest, "--public-key")!) : undefined;
+      const verifyOpts = { trustStore, publicKey: pinned };
+
+      if (sub === "keygen") {
+        const gen = generateKeyFiles(
+          flag(rest, "--private") ?? defaultPrivate,
+          flag(rest, "--public") ?? defaultPublic);
+        console.log(`keyId: ${gen.keyId} (short: ${gen.shortKeyId})`);
+        console.log(`private key: ${gen.privateKeyPath} (0600 — protect it; there is no key custody/KMS)`);
+        console.log(`public key:  ${gen.publicKeyPath}`);
+        console.log(`next: agent-ledger trust add ${gen.publicKeyPath} --label <name>`);
+        return 0;
+      }
+
+      if (sub === "sign") {
+        const [runId] = positionals(rest, ["--key", "--policy", "--signer", "--out"]);
+        if (!runId) { console.error("usage: attest sign <runId> [--key private.pem] [--policy file] [--signer name] [--out file]"); return 2; }
+        const policyFile = flag(rest, "--policy");
+        const privateKey = loadPrivateKey(flag(rest, "--key") ?? defaultPrivate);
+        const policy = policyFile ? parsePolicy(readFileSync(policyFile, "utf8")) : undefined;
+        let att;
+        try {
+          att = signRun(store, runId, privateKey, { policy, signer: flag(rest, "--signer") });
+        } catch (err) {
+          // Refusing to sign a tampered run is a verification failure, not usage.
+          console.error(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+        const out = flag(rest, "--out");
+        if (out) {
+          writeFileSync(out, JSON.stringify(att, null, 2) + "\n", { flag: "wx" });
+          console.log(`signed ${runId} head=${att.payload.headHash.slice(0, 12)}… events=${att.payload.eventCount} key=${shortKeyId(att.payload.keyId)}… -> ${out}`);
+        } else {
+          console.log(JSON.stringify(att, null, 2));
+        }
+        return 0;
+      }
+
+      if (sub === "sign-bundle") {
+        const [bundleFile] = positionals(rest, ["--key", "--signer", "--out"]);
+        const out = flag(rest, "--out");
+        if (!bundleFile) { console.error("usage: attest sign-bundle <bundle.json> [--key private.pem] [--signer name] [--out file] [--attach]"); return 2; }
+        if (rest.includes("--attach") && !out) {
+          console.error("attest sign-bundle --attach requires --out <file> (the input bundle is never modified in place)");
+          return 2;
+        }
+        const bundle = JSON.parse(readFileSync(bundleFile, "utf8")) as ReplayBundle;
+        const privateKey = loadPrivateKey(flag(rest, "--key") ?? defaultPrivate);
+        let att;
+        try {
+          att = signBundle(bundle, privateKey, { signer: flag(rest, "--signer") });
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+        if (rest.includes("--attach")) {
+          writeFileSync(out!, JSON.stringify(attachAttestation(bundle, att), null, 2) + "\n");
+          console.log(`signed bundle ${bundle.meta.runId} key=${shortKeyId(att.payload.keyId)}… -> ${out} (attestation embedded)`);
+        } else if (out) {
+          writeFileSync(out, JSON.stringify(att, null, 2) + "\n", { flag: "wx" });
+          console.log(`signed bundle ${bundle.meta.runId} key=${shortKeyId(att.payload.keyId)}… -> ${out}`);
+        } else {
+          console.log(JSON.stringify(att, null, 2));
+        }
+        return 0;
+      }
+
+      if (sub === "verify") {
+        const [runId, attFile] = positionals(rest, ["--trust", "--public-key", "--policy"]);
+        if (!runId || !attFile) { console.error("usage: attest verify <runId> <attestation.json> [--trust file] [--public-key file] [--policy file] [--allow-untrusted]"); return 2; }
+        const policyFile = flag(rest, "--policy");
+        const result = verifyRunAttestation(
+          store, runId, readFileSync(attFile, "utf8"),
+          { ...verifyOpts, policy: policyFile ? parsePolicy(readFileSync(policyFile, "utf8")) : undefined });
+        printAttestationResult(result);
+        return attestationExitCode([result], rest.includes("--allow-untrusted"));
+      }
+
+      if (sub === "verify-bundle") {
+        const [bundleFile, attFile] = positionals(rest, ["--trust", "--public-key"]);
+        if (!bundleFile) { console.error("usage: attest verify-bundle <bundle.json> [attestation.json] [--trust file] [--public-key file] [--allow-untrusted]"); return 2; }
+        const bundle = JSON.parse(readFileSync(bundleFile, "utf8")) as ReplayBundle;
+        const results = attFile
+          ? [verifyAttestationAgainstBundle(bundle, readFileSync(attFile, "utf8"), verifyOpts)]
+          : verifyBundleAttestations(bundle, verifyOpts);
+        if (!results.length) {
+          console.error(`bundle ${bundleFile} carries no embedded attestations — nothing was verified`);
+          return 1;
+        }
+        for (const r of results) printAttestationResult(r);
+        return attestationExitCode(results, rest.includes("--allow-untrusted"));
+      }
+
+      console.error("usage: attest keygen|sign|sign-bundle|verify|verify-bundle …");
+      return 2;
+    }
+
+    case "trust": {
+      const sub = args[0];
+      const rest = args.slice(1);
+      const trustPath = flag(rest, "--trust") ?? join(store.root, "trust.json");
+
+      if (sub === "add") {
+        const [pubFile] = positionals(rest, ["--label", "--trust"]);
+        if (!pubFile) { console.error("usage: trust add <publicKey.pem> [--label name] [--trust file]"); return 2; }
+        const { store: next, key, alreadyTrusted } = addTrustedKey(
+          loadTrustStore(trustPath), loadPublicKey(pubFile), { label: flag(rest, "--label") });
+        saveTrustStore(trustPath, next);
+        console.log(`${alreadyTrusted ? "already trusted" : "trusted"} ${key.keyId} (short: ${shortKeyId(key.keyId)})${key.label ? ` label=${key.label}` : ""} -> ${trustPath}`);
+        return 0;
+      }
+
+      if (sub === "list") {
+        const ts = loadTrustStore(trustPath);
+        if (!ts.keys.length && !ts.revoked.length) console.log(`(empty trust store: ${trustPath})`);
+        for (const k of ts.keys) {
+          console.log(`${shortKeyId(k.keyId)}…  ${trustStatus(ts, k.keyId).padEnd(7)}  ${k.label ?? "-"}  added ${k.addedAt}  ${k.keyId}`);
+        }
+        for (const r of ts.revoked) {
+          if (ts.keys.some((k) => k.keyId === r.keyId)) continue; // already shown as revoked
+          console.log(`${shortKeyId(r.keyId)}…  revoked  -  revoked ${r.revokedAt}${r.reason ? ` (${r.reason})` : ""}  ${r.keyId}`);
+        }
+        return 0;
+      }
+
+      if (sub === "remove") {
+        const [id] = positionals(rest, ["--trust"]);
+        if (!id) { console.error("usage: trust remove <keyId|prefix> [--trust file]"); return 2; }
+        const ts = loadTrustStore(trustPath);
+        const keyId = resolveKeyId(ts, id);
+        const { store: next, removed } = removeTrustedKey(ts, keyId);
+        if (!removed) { console.error(`key ${shortKeyId(keyId)}… is not in the trusted list`); return 1; }
+        saveTrustStore(trustPath, next);
+        console.log(`removed ${keyId} from trusted list (revocations, if any, are kept)`);
+        return 0;
+      }
+
+      if (sub === "revoke") {
+        const ts = loadTrustStore(trustPath);
+        const pubFile = flag(rest, "--public-key");
+        const [id] = positionals(rest, ["--reason", "--trust", "--public-key"]);
+        if (!pubFile && !id) { console.error("usage: trust revoke <keyId|prefix> [--reason text] | trust revoke --public-key <file> [--reason text]"); return 2; }
+        const keyId = pubFile
+          ? keyIdForPublicKey(loadPublicKey(pubFile))
+          : resolveKeyId(ts, id);
+        const { store: next, entry, alreadyRevoked } = revokeKey(ts, keyId, { reason: flag(rest, "--reason") });
+        saveTrustStore(trustPath, next);
+        console.log(`${alreadyRevoked ? "already revoked" : "revoked"} ${entry.keyId} at ${entry.revokedAt}${entry.reason ? ` (${entry.reason})` : ""}`);
+        return 0;
+      }
+
+      console.error("usage: trust add|list|remove|revoke …");
+      return 2;
     }
 
     case "proxy": {

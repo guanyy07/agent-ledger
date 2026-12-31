@@ -89,6 +89,11 @@ agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
 agent-ledger approvals | approve <id> | deny <id>
 agent-ledger policy check <tool> [argsJson] [--policy file]
 agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json] [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
+agent-ledger attest keygen | sign <runId> [--policy file] [--out file]
+agent-ledger attest sign-bundle <bundle.json> [--attach --out file]
+agent-ledger attest verify <runId> <attestation.json> [--trust file] [--allow-untrusted]
+agent-ledger attest verify-bundle <bundle.json> [attestation.json]
+agent-ledger trust add <publicKey.pem> [--label name] | list | remove <keyId> | revoke <keyId> [--reason text]
 agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
 agent-ledger serve [--port 4317]
 ```
@@ -140,6 +145,70 @@ explicit warning, since only hashes of uncommitted changes were recorded). Non-g
 a deterministic tree hash (`.git`/`node_modules` excluded by default,
 symlinks hashed by target and never followed, bounded and fail-closed).
 
+## Signed attestation & trust
+
+The hash chain proves a run was not edited after the fact — but only to
+someone who trusts the copy they hold. An **attestation** binds a run's head
+to an Ed25519 key (Node built-in crypto, zero dependencies): *the holder of
+this key saw run R with head H, N events, under policy P, at time T.* Anyone
+can verify that offline, against the run or a replay bundle, and a local
+**trust store** decides whose keys count.
+
+```bash
+agent-ledger attest keygen                 # .agent-ledger/keys/ed25519-{private,public}.pem
+agent-ledger trust add .agent-ledger/keys/ed25519-public.pem --label ci-signer
+agent-ledger attest sign <runId> --policy agent-ledger.policy.json --signer ci --out run.att.json
+agent-ledger attest verify <runId> run.att.json          # exit 0 only when valid + trusted
+# …or sign a bundle and embed the attestation in it:
+agent-ledger export <runId> run.bundle.json
+agent-ledger attest sign-bundle run.bundle.json --attach --out run.attested.json
+agent-ledger attest verify-bundle run.attested.json      # offline, no store needed
+agent-ledger trust revoke <keyId|prefix> --reason "laptop lost"   # permanent
+```
+
+The signed payload is versioned (`agent-ledger/attestation` v1) and
+canonical-JSON serialised — the same serialisation the hash chain uses. It
+carries `runId`, `headHash`, `eventCount`, `policyHash`, `signedAt`, `keyId`
+(the full sha256 fingerprint of the public key's DER encoding; a 16-char
+short form is shown for humans, comparisons always use the full fingerprint)
+and an optional signer note. `policyHash` is the hash of the policy supplied
+at signing (or the bundle's embedded policy, or one recorded in the events);
+when no policy is known it is signed as explicit `null` — never invented, and
+a policy claimed later will not verify against a `null` attestation. Note
+`bundleHash` covers `{meta, events}` only; the attestation's `policyHash` is
+what binds a bundle's embedded policy, so swapping the policy after signing
+fails verification. Embedding attestations does not change `bundleHash`, so
+older builds still import attested bundles.
+
+Verification is fail-closed and distinguishes outcomes instead of collapsing
+them into pass/fail:
+
+| Status | Meaning |
+|---|---|
+| `valid` | Signature verifies, target matches, key is trusted (trust store or `--public-key` pin). Only this exits 0. |
+| `valid-but-untrusted` | Signature and target verify, but the key is not in the trust store. Exits 1 unless `--allow-untrusted`. |
+| `mismatch` | Signature verifies, but the run/bundle moved on (events appended, policy differs) or its chain/bundle hash fails. |
+| `revoked` | The signing key is on the trust store's revocation list. Never passes. |
+| `invalid` | Malformed attestation, bad signature, or keyId not matching the embedded public key. |
+
+Signing refuses a run or bundle whose hash chain does not verify. The public
+key embedded in an attestation is self-asserted — trust comes only from your
+trust store (`.agent-ledger/trust.json` by default: trusted keys + revocation
+list, strictly parsed; a store edited to swap a key under a trusted `keyId`
+is rejected wholesale), so only `trust add` a key you obtained out of band.
+
+**Threat-model boundaries.** A signature proves the key holder attested to
+this exact head/event-count/policy at the asserted time; it does **not**
+prove the agent's actions were correct or complete, that events were true
+when recorded, or that no other run exists. `signedAt` is the signer's clock,
+not a trusted timestamp. There is **no key custody or KMS**: the private key
+is a PEM file written `0600`, never overwritten and never printed, and
+protecting/backing it up is on you — lose it and you cannot sign as that key;
+leak it and anyone can, until verifiers' trust stores revoke it. Revocation
+is permanent (there is deliberately no un-revoke) and only as current as the
+trust store each verifier holds.
+
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -175,7 +244,8 @@ recorder, fork/resume/diff/bisect, replay bundles, web console (SSE live
 tail, search, side-by-side diff), GitHub Action, CLI, multi-process append
 locking, archival/compaction, optional SQLite index, git + filesystem
 snapshot checkpoints, replay matrix, deterministic parallel tool-call
-fan-out, 53 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+fan-out, policy impact simulator, signed attestation & trust store
+(Ed25519 sign/verify, revocation, offline bundle verification), 72 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

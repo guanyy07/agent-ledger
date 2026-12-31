@@ -58,9 +58,13 @@
       Fail-closed: tampered runs refused, unknown policy fields throw,
       redacted-arg calls inconclusive when an arg rule could match.
       (`simulatePolicy` + `policy simulate`, `--md`, `--fail-on`)
-- [ ] Signed attestation & trust: Ed25519 (Node built-in, zero deps)
+- [x] Signed attestation & trust: Ed25519 (Node built-in, zero deps)
       sign/verify over run head + policy hash, trust store + revocation,
       offline verification of bundles. No key custody/KMS.
+      (`attest keygen/sign/sign-bundle/verify/verify-bundle` + `trust
+      add/list/remove/revoke`; signing refuses tampered chains; verification
+      distinguishes valid / valid-but-untrusted / mismatch / revoked /
+      invalid; attestations embed in bundles without changing bundleHash)
 - [ ] Run oracle & auto-bisect: structured invariants
       (good | bad | indeterminate — never silently good) driving
       replay/matrix/bisect judgement automatically.

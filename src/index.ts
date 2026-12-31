@@ -22,6 +22,20 @@ export { McpProxy } from "./proxy.js";
 export type { ProxyOptions } from "./proxy.js";
 export { createConsoleServer, serveConsole, consoleHtml } from "./server.js";
 export { canonical, sha256, hashValue, redact, containsSecret } from "./hash.js";
+export {
+  generateKeyFiles, loadPrivateKey, parsePrivateKey, loadPublicKey, parsePublicKeyPem,
+  keyIdForPublicKey, shortKeyId, policyHash, recordedPolicyHash,
+  signRun, signBundle, attachAttestation, parseAttestation,
+  verifyRunAttestation, verifyAttestationAgainstBundle, verifyBundleAttestations,
+  verifyBundleIntegrity, emptyTrustStore, parseTrustStore, loadTrustStore, saveTrustStore,
+  addTrustedKey, removeTrustedKey, revokeKey, resolveKeyId, isRevoked, trustStatus,
+  ATTESTATION_FORMAT, TRUST_STORE_FORMAT,
+} from "./attest.js";
+export type {
+  Attestation, AttestationPayload, AttestedReplayBundle, AttestationStatus,
+  AttestationResult, VerifyAttestationOptions, SignOptions, GeneratedKeyFiles,
+  TrustStore, TrustedKey, RevokedKey,
+} from "./attest.js";
 export type {
   LedgerEvent, EventKind, RunMeta, RunStatus, Policy, PolicyRule,
   PolicyDecisionKind, PolicyVerdict, ApprovalRequest, ReplayBundle,
