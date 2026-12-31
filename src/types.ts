@@ -44,6 +44,8 @@ export interface LedgerEvent {
 export type RunStatus = "running" | "finished" | "failed" | "forked";
 
 export interface RunMeta {
+  /** Ledger schema version; readers fail closed on unknown future versions. */
+  schemaVersion?: number;
   runId: string;
   name: string;
   status: RunStatus;

@@ -47,6 +47,7 @@ export class LedgerStore {
     mkdirSync(dir, { recursive: true });
     const now = new Date().toISOString();
     const meta: RunMeta = {
+      schemaVersion: 1,
       runId, name, status: "running", createdAt: now, updatedAt: now,
       eventCount: 0, headHash: "genesis", labels,
     };
@@ -66,7 +67,9 @@ export class LedgerStore {
   readMeta(runId: string): RunMeta {
     const path = join(this.runDir(runId), "meta.json");
     if (!existsSync(path)) throw new Error(`run not found: ${runId}`);
-    return JSON.parse(readFileSync(path, "utf8")) as RunMeta;
+    const meta = JSON.parse(readFileSync(path, "utf8")) as RunMeta;
+    if ((meta.schemaVersion ?? 1) > 1) throw new Error(`unsupported ledger schemaVersion ${meta.schemaVersion} (this build reads <= 1)`);
+    return meta;
   }
 
   listRuns(): RunMeta[] {
@@ -157,6 +160,7 @@ export class LedgerStore {
     writeFileSync(join(dir, "events.jsonl"), kept.map((e) => JSON.stringify(e)).join("\n") + "\n");
     const now = new Date().toISOString();
     const meta: RunMeta = {
+      schemaVersion: 1,
       runId: childId,
       name: name ?? `${parent.name} (fork @${cut})`,
       status: "forked",
