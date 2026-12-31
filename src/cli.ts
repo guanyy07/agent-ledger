@@ -6,8 +6,9 @@ import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { McpProxy } from "./proxy.js";
 import { resumePlan } from "./replay.js";
 import { serveConsole } from "./server.js";
+import { LedgerIndex } from "./sqlite-index.js";
 import { LedgerStore } from "./store.js";
-import type { Policy, ReplayBundle } from "./types.js";
+import type { EventKind, Policy, ReplayBundle, RunStatus } from "./types.js";
 
 /**
  * agent-ledger CLI
@@ -32,6 +33,10 @@ Usage:
   agent-ledger archives                  list archived runs
   agent-ledger restore <runId> [--as ID] restore an archived run
   agent-ledger import <file> [--as ID]   import a replay bundle
+  agent-ledger index                     rebuild the optional SQLite index (Node >= 22.5)
+  agent-ledger query runs|events [--status S] [--name text] [--label k=v]
+                     [--tool T] [--kind K] [--text text] [--run ID]
+                     [--since ISO] [--until ISO] [--limit N]   (JSON output)
   agent-ledger approvals                 list approval queue
   agent-ledger approve <id> | deny <id>
   agent-ledger policy check <tool> [argsJson] [--policy file]
@@ -197,6 +202,46 @@ async function main(argv: string[]): Promise<number> {
       if (!args[0]) { console.error("usage: restore <runId> [--as ID]"); return 2; }
       const meta = store.restoreArchive(args[0], { asRunId: flag(args, "--as") });
       console.log(`restored as ${meta.runId} (${meta.eventCount} events, chain verified)`);
+      return 0;
+    }
+
+    case "index": {
+      const idx = new LedgerIndex(store);
+      try {
+        const stats = idx.rebuild();
+        console.log(`indexed ${stats.runs} runs / ${stats.events} events -> ${stats.path}`);
+      } finally { idx.close(); }
+      return 0;
+    }
+
+    case "query": {
+      if (args[0] !== "runs" && args[0] !== "events") {
+        console.error("usage: query runs|events [--status S] [--name text] [--label k=v] [--tool T] [--kind K] [--text text] [--run ID] [--since ISO] [--until ISO] [--limit N]");
+        return 2;
+      }
+      const labelFlag = flag(args, "--label");
+      const eq = labelFlag?.indexOf("=") ?? -1;
+      if (labelFlag && eq < 1) { console.error("--label expects k=v"); return 2; }
+      const idx = new LedgerIndex(store);
+      try {
+        const limit = flag(args, "--limit") ? Number(flag(args, "--limit")) : undefined;
+        const common = {
+          tool: flag(args, "--tool"),
+          kind: flag(args, "--kind") as EventKind | undefined,
+          since: flag(args, "--since"),
+          until: flag(args, "--until"),
+          limit,
+        };
+        const result = args[0] === "runs"
+          ? idx.queryRuns({
+              ...common,
+              status: flag(args, "--status") as RunStatus | undefined,
+              nameContains: flag(args, "--name"),
+              ...(labelFlag ? { label: { key: labelFlag.slice(0, eq), value: labelFlag.slice(eq + 1) } } : {}),
+            })
+          : idx.queryEvents({ ...common, runId: flag(args, "--run"), textContains: flag(args, "--text") });
+        console.log(JSON.stringify(result, null, 2));
+      } finally { idx.close(); }
       return 0;
     }
 

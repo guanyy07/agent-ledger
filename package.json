@@ -56,6 +56,10 @@
     "./adapters": {
       "import": "./dist/src/adapters.js",
       "types": "./dist/src/adapters.d.ts"
+    },
+    "./sqlite-index": {
+      "import": "./dist/src/sqlite-index.js",
+      "types": "./dist/src/sqlite-index.d.ts"
     }
   },
   "files": [

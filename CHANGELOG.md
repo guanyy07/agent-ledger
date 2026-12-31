@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased (0.3 in progress)
+## Unreleased (0.3 — all ROADMAP boxes done, release pending)
+- Optional SQLite index: `LedgerIndex` + `index` / `query runs|events` CLI.
+  `node:sqlite` (Node >= 22.5) loaded lazily, zero runtime deps preserved,
+  Node 20 unaffected. JSONL stays the source of truth; the index is a
+  deletable derived cache that auto-refreshes when live metadata drifts.
+  Rebuild verifies every hash chain first and refuses tampered runs,
+  leaving the previous index untouched. Tests 28 → 32.
 - Archival/compaction: `archiveRun` + `archive`/`archives`/`restore` CLI.
   Finished runs archive to `archives/<runId>.bundle.json` (a replay bundle);
   running runs and existing archives are refused, and `--remove` deletes the

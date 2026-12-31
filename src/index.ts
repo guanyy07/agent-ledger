@@ -1,4 +1,6 @@
 export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo } from "./store.js";
+export { LedgerIndex, sqliteAvailable } from "./sqlite-index.js";
+export type { IndexStats, RunQuery, EventQuery, IndexedEvent } from "./sqlite-index.js";
 export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, PolicyEngine, resolveArgPath, matchArg } from "./policy.js";
 export { wrapFetch, detectProvider, splitSseChunks } from "./fetch.js";
 export type { WrapFetchOptions } from "./fetch.js";

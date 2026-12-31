@@ -27,8 +27,10 @@
       architecture → milestones → tests → release → community)
 
 ## 0.3 — Scale the store
-- [ ] Optional SQLite index (`node:sqlite`) over the JSONL log for fast
-      queries across thousands of runs; JSONL stays the source of truth
+- [x] Optional SQLite index (`node:sqlite`, Node >= 22.5, lazily loaded so
+      Node 20 keeps working) over the JSONL log for fast cross-run queries;
+      JSONL stays the source of truth, the index is a deletable derived
+      cache, rebuild verifies every chain first and refuses tampered runs
 - [x] Compaction / archival of old runs into bundles (`archiveRun`/`archive` CLI:
       finished runs only, never overwrites, `--remove` deletes the live run
       only after the bundle is re-read and hash-checked, under the append lock)

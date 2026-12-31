@@ -83,6 +83,7 @@ agent-ledger resume <runId>
 agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
 agent-ledger export <runId> <file> | import <file> [--as ID]
 agent-ledger archive <runId> [--remove] | archives | restore <runId> [--as ID]
+agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
 agent-ledger approvals | approve <id> | deny <id>
 agent-ledger policy check <tool> [argsJson] [--policy file]
 agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
@@ -111,9 +112,13 @@ replay.callTool("read_file", { path: "README.md" });    // frozen result, no liv
 
 ## Design notes & honest boundaries
 
-- **JSONL first, SQLite later.** One line = one commit (WAL-like append),
-  Git-reviewable, no native dependency. The hash chain gives tamper
-  evidence; a SQLite index can be layered on without changing the format.
+- **JSONL first, SQLite as a derived index.** One line = one commit
+  (WAL-like append), Git-reviewable, no native dependency. The hash chain
+  gives tamper evidence. For fast cross-run queries, `agent-ledger index`
+  builds an optional SQLite cache (`node:sqlite`, Node >= 22.5, lazily
+  loaded — Node 20 keeps working without it); the JSONL log stays the
+  source of truth, the index file is deletable, and rebuild refuses
+  tampered runs instead of indexing them.
 - **Frozen at the I/O boundary.** Replay does not snapshot the world behind
   a tool and does not claim absolute LLM determinism. A live model can still
   fork — that's exactly what diff is for.
