@@ -60,6 +60,14 @@
     "./sqlite-index": {
       "import": "./dist/src/sqlite-index.js",
       "types": "./dist/src/sqlite-index.d.ts"
+    },
+    "./matrix": {
+      "import": "./dist/src/matrix.js",
+      "types": "./dist/src/matrix.d.ts"
+    },
+    "./snapshot": {
+      "import": "./dist/src/snapshot.js",
+      "types": "./dist/src/snapshot.d.ts"
     }
   },
   "files": [

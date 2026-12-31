@@ -78,7 +78,9 @@ Every call, decision, approval and result lands in the run ledger.
 
 ```
 agent-ledger init | demo | list | show <runId> | verify <runId>
-agent-ledger fork <runId> [--at N] [--name X]
+agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]
+agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] | snapshot [DIR]
+agent-ledger matrix <baseline> <label=runId...> [--md] [--fail-on fatal|warn|any]
 agent-ledger resume <runId>
 agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
 agent-ledger export <runId> <file> | import <file> [--as ID]
@@ -108,7 +110,19 @@ const fork = store.fork(run.runId, 3, "prompt v2");     // diverge from the chec
 const replay = new ReplayEngine(store.readEvents(run.runId));
 replay.callTool("read_file", { path: "README.md" });    // frozen result, no live call
 // replay.callTool("write_file", {...})                  // throws ReplayMissError — fail-closed
+replay.callFanOut([                                     // parallel batch, atomic:
+  { tool: "read_file", args: { path: "a" }, callId: "c1" },  // any order, any miss
+  { tool: "read_file", args: { path: "b" }, callId: "c2" },  // consumes nothing
+]);
 ```
+
+Compare N model/prompt variants against one baseline in a single ranked
+table (`agent-ledger matrix <baseline> gpt-x=<runId> claude-y=<runId> --md`),
+and pin a checkpoint to the worktree it ran against:
+`agent-ledger checkpoint <runId> --git-dir .` records HEAD + a dirty-state
+hash (no contents, no paths); `fork --git-dir . --require-snapshot` then
+refuses to fork if the tree no longer matches. The worktree itself is
+never modified.
 
 ## Design notes & honest boundaries
 
@@ -121,7 +135,11 @@ replay.callTool("read_file", { path: "README.md" });    // frozen result, no liv
   tampered runs instead of indexing them.
 - **Frozen at the I/O boundary.** Replay does not snapshot the world behind
   a tool and does not claim absolute LLM determinism. A live model can still
-  fork — that's exactly what diff is for.
+  fork — that's exactly what diff is for. Parallel tool calls pair by
+  `callId` (FIFO fallback) and replay as an atomic, order-insensitive batch.
+- **Git snapshots are verify-only (lite).** A checkpoint can prove the
+  worktree still matches what the agent saw (HEAD + dirty hash); it never
+  restores or overwrites your files.
 - **Secrets never land on disk.** Redaction happens before append, with
   stable `[REDACTED:<hash8>]` placeholders so different tokens still diff.
 - **Local-first means local.** The console binds `127.0.0.1`; nothing is

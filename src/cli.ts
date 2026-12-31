@@ -4,7 +4,9 @@ import { bisectRuns } from "./bisect.js";
 import { diffRuns, diffToMarkdown } from "./diff.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { McpProxy } from "./proxy.js";
+import { replayMatrix, matrixToMarkdown } from "./matrix.js";
 import { resumePlan } from "./replay.js";
+import { captureGitSnapshot } from "./snapshot.js";
 import { serveConsole } from "./server.js";
 import { LedgerIndex } from "./sqlite-index.js";
 import { LedgerStore } from "./store.js";
@@ -23,7 +25,10 @@ Usage:
   agent-ledger list                      list runs
   agent-ledger show <runId>              timeline + verify + resume plan
   agent-ledger verify <runId>            verify the hash chain
-  agent-ledger fork <runId> [--at N] [--name X]
+  agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]
+  agent-ledger checkpoint <runId> [--label X] [--git-dir DIR]  record checkpoint (+ git snapshot)
+  agent-ledger snapshot [DIR]            print git snapshot (HEAD + dirty hash) as JSON
+  agent-ledger matrix <baseline> <label=runId|runId...> [--md] [--fail-on fatal|warn|any]
   agent-ledger resume <runId>            print the resume plan (JSON)
   agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
   agent-ledger bisect <a> <b>            first drifting checkpoint (recorded runs)
@@ -122,10 +127,49 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "fork": {
-      if (!args[0]) { console.error("usage: fork <runId> [--at N] [--name X]"); return 2; }
+      if (!args[0]) { console.error("usage: fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]"); return 2; }
       const at = flag(args, "--at");
-      const meta = store.fork(args[0], at !== undefined ? Number(at) : undefined, flag(args, "--name"));
+      const meta = store.fork(args[0], at !== undefined ? Number(at) : undefined, flag(args, "--name"), {
+        cwd: flag(args, "--git-dir"),
+        requireSnapshotMatch: args.includes("--require-snapshot"),
+      });
       console.log(meta.runId);
+      return 0;
+    }
+
+    case "checkpoint": {
+      if (!args[0]) { console.error("usage: checkpoint <runId> [--label X] [--git-dir DIR]"); return 2; }
+      const e = store.checkpoint(args[0], flag(args, "--label") ?? "checkpoint", { cwd: flag(args, "--git-dir") });
+      console.log(JSON.stringify(e.data));
+      return 0;
+    }
+
+    case "snapshot": {
+      console.log(JSON.stringify(captureGitSnapshot(args[0] ?? process.cwd()), null, 2));
+      return 0;
+    }
+
+    case "matrix": {
+      const positional = args.filter((x) => !x.startsWith("--") && x !== flag(args, "--fail-on") && x !== flag(args, "--policy"));
+      const [baselineId, ...variantSpecs] = positional;
+      if (!baselineId || variantSpecs.length === 0) {
+        console.error("usage: matrix <baseline> <label=runId|runId...> [--md] [--fail-on fatal|warn|any]");
+        return 2;
+      }
+      const variants = variantSpecs.map((spec) => {
+        const eq = spec.indexOf("=");
+        const runId = eq > 0 ? spec.slice(eq + 1) : spec;
+        const label = eq > 0 ? spec.slice(0, eq) : store.readMeta(runId).name;
+        return { label, events: store.readEvents(runId) };
+      });
+      const matrix = replayMatrix(store.readEvents(baselineId), variants, {
+        baselineLabel: store.readMeta(baselineId).name, policy: loadPolicy(args),
+      });
+      console.log(args.includes("--md") ? matrixToMarkdown(matrix) : JSON.stringify(matrix, null, 2));
+      const failOn = flag(args, "--fail-on") ?? "fatal";
+      if (failOn === "fatal" && matrix.totals.fatal > 0) return 1;
+      if (failOn === "warn" && matrix.rows.some((r) => r.fatal + r.warn > 0)) return 1;
+      if (failOn === "any" && matrix.totals.identical < matrix.totals.variants) return 1;
       return 0;
     }
 

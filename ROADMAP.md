@@ -38,9 +38,22 @@
       allocation, fail-closed on timeout, stale-lock stealing)
 
 ## 0.4 — Deeper replay
-- [ ] Filesystem/Git snapshot checkpoints (fork = ledger prefix + worktree)
-- [ ] Replay matrix: same baseline, N model/prompt variants, one table
-- [ ] Deterministic parallel tool-call fan-out handling in replay
+- [x] Git snapshot checkpoints, lite: a checkpoint records HEAD + a hash of
+      the dirty worktree state (no contents, no paths); fork verifies and
+      reports the match in `fork.created`, and `--require-snapshot` fails
+      closed on mismatch. The worktree is never modified — materialising a
+      separate checkout for a fork is future work (see below), never an
+      in-place overwrite
+- [x] Replay matrix: same baseline, N model/prompt variants, one table
+      (`replayMatrix` + `matrix` CLI, deterministic ranking, Markdown)
+- [x] Deterministic parallel tool-call fan-out handling in replay
+      (callId pairing, FIFO fallback, atomic order-insensitive
+      `callFanOut`, orphan results reported and never served)
+
+## Later
+- [ ] Fork worktree materialisation: check out the recorded snapshot into a
+      *separate* directory (never overwrite the live worktree)
+- [ ] Filesystem (non-git) snapshot checkpoints
 
 ## Non-goals
 - Hosted SaaS observability (use Langfuse/LangSmith if you want that)

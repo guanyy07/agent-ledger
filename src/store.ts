@@ -2,6 +2,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, redact, sha256 } from "./hash.js";
+import { captureGitSnapshot, compareGitSnapshot, parseGitSnapshot, type GitSnapshot, type SnapshotCheck } from "./snapshot.js";
 import type { ApprovalRequest, EventKind, LedgerEvent, Policy, ReplayBundle, RunMeta } from "./types.js";
 
 /**
@@ -35,6 +36,15 @@ export interface ArchiveInfo {
   bundleHash: string;
   /** True when the live run directory was removed after archiving. */
   removed: boolean;
+}
+
+export interface ForkOptions {
+  /** Directory whose git worktree is checked against the latest snapshot
+   *  checkpoint at/before the fork point. Report-only unless required. */
+  cwd?: string;
+  /** Fail closed (no fork created) when the worktree does not match the
+   *  recorded snapshot, or when no snapshot was recorded. Requires cwd. */
+  requireSnapshotMatch?: boolean;
 }
 
 export interface StoreOptions {
@@ -203,11 +213,54 @@ export class LedgerStore {
    * of the parent's events up to that point, then diverges. This is the
    * "resume from checkpoint with a different prompt/model/policy" primitive.
    */
-  fork(runId: string, atSeq?: number, name?: string): RunMeta {
+  /**
+   * Append a checkpoint, optionally recording a git snapshot (HEAD +
+   * dirty-state hash, never file contents) of `cwd`. Fork can later
+   * verify/report whether the worktree still matches. The worktree is
+   * never modified by checkpointing or forking (lite snapshots, 0.4).
+   */
+  checkpoint(runId: string, label: string, opts: { cwd?: string; snapshot?: GitSnapshot } = {}): LedgerEvent {
+    const snapshot = opts.snapshot ?? (opts.cwd ? captureGitSnapshot(opts.cwd) : undefined);
+    return this.append(runId, "checkpoint", {
+      label, ...(snapshot ? { gitSnapshot: parseGitSnapshot(snapshot) } : {}),
+    });
+  }
+
+  /** Latest recorded git snapshot at/before `atSeq`, if any. */
+  recordedSnapshot(runId: string, atSeq?: number): { seq: number; snapshot: GitSnapshot } | undefined {
+    let found: { seq: number; snapshot: GitSnapshot } | undefined;
+    for (const e of this.readEvents(runId)) {
+      if (atSeq !== undefined && e.seq > atSeq) break;
+      if (e.kind === "checkpoint" && e.data.gitSnapshot !== undefined) {
+        found = { seq: e.seq, snapshot: parseGitSnapshot(e.data.gitSnapshot) };
+      }
+    }
+    return found;
+  }
+
+  /** Compare the worktree at `cwd` with the latest recorded snapshot. */
+  snapshotCheck(runId: string, cwd = process.cwd(), atSeq?: number): SnapshotCheck {
+    const recorded = this.recordedSnapshot(runId, atSeq);
+    if (!recorded) {
+      return { status: "no-recorded-snapshot", matches: false,
+        reasons: ["no git snapshot checkpoint recorded at/before the fork point"] };
+    }
+    return compareGitSnapshot(recorded.snapshot, captureGitSnapshot(cwd));
+  }
+
+  fork(runId: string, atSeq?: number, name?: string, opts: ForkOptions = {}): RunMeta {
     const parent = this.readMeta(runId);
     const events = this.readEvents(runId);
     const cut = atSeq ?? events.length - 1;
     if (cut < 0 || cut >= events.length) throw new Error(`fork seq ${cut} out of range 0..${events.length - 1}`);
+    if (opts.requireSnapshotMatch && !opts.cwd) {
+      throw new Error("requireSnapshotMatch requires cwd (fail-closed)");
+    }
+    // Checked before the child run exists: a required mismatch creates nothing.
+    const snapshotCheck = opts.cwd ? this.snapshotCheck(runId, opts.cwd, cut) : undefined;
+    if (opts.requireSnapshotMatch && !snapshotCheck?.matches) {
+      throw new Error(`refusing to fork: worktree does not match recorded snapshot (${snapshotCheck?.reasons.join("; ")})`);
+    }
     const childId = newRunId();
     const dir = this.runDir(childId);
     mkdirSync(dir, { recursive: true });
@@ -234,7 +287,12 @@ export class LedgerStore {
       labels: { ...parent.labels },
     };
     this.writeMeta(meta);
-    this.append(childId, "fork.created", { parentRunId: runId, forkedAtSeq: cut });
+    this.append(childId, "fork.created", {
+      parentRunId: runId, forkedAtSeq: cut,
+      ...(snapshotCheck ? { gitSnapshotCheck: {
+        status: snapshotCheck.status, matches: snapshotCheck.matches, reasons: snapshotCheck.reasons,
+      } } : {}),
+    });
     return this.readMeta(childId);
   }
 

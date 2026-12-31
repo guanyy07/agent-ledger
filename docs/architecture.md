@@ -61,3 +61,15 @@ different position is `order-drift`. Severity: drift on a write tool is
 JSONL is Git-reviewable, append-only by construction, and dependency-free.
 SQLite would be an index, not a better source of truth; it's on the roadmap
 as an optional `node:sqlite` layer.
+
+## Replay matrix, fan-out, git snapshots (0.4)
+
+`replayMatrix(baseline, variants)` diffs N recorded variants against one
+baseline into a single deterministically ranked table (pure, offline).
+Tool call/result pairing (`pairToolCalls`) is by explicit `callId` first,
+FIFO per tool otherwise, so parallel same-tool calls never cross-wire;
+`ReplayEngine.callFanOut` serves a batch as an atomic multiset match.
+Git snapshot checkpoints are lite and verify-only: HEAD + dirty-state
+hash are recorded at a checkpoint, fork reports (or, with
+`requireSnapshotMatch`, enforces) the match, and the worktree is never
+modified. See `src/matrix.ts`, `src/replay.ts`, `src/snapshot.ts`.

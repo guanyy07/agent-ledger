@@ -1,0 +1,163 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, lstatSync, openSync, readSync, readlinkSync } from "node:fs";
+import { join } from "node:path";
+import { canonical, sha256 } from "./hash.js";
+
+/**
+ * Git snapshot checkpoints — lite (ROADMAP 0.4).
+ *
+ * A checkpoint records *where the worktree was* (HEAD + a hash of the
+ * dirty state) so a later fork can verify/report whether the tree still
+ * matches what the agent saw. It deliberately does **not** restore or
+ * overwrite a worktree: silently resetting a user's files to replay a run
+ * is exactly the kind of destructive magic this project refuses. Full
+ * worktree materialisation (separate checkout, never in place) is future
+ * work; see ROADMAP.
+ *
+ * Privacy: only hashes and counts are recorded — no file contents, no
+ * paths. `dirtyHash` covers, per changed/untracked path (sorted): the
+ * porcelain status code, the path, the file mode, and a sha256 of the
+ * file content (symlinks hash their target, never followed). Ignored
+ * files are excluded, matching git's own view. Anything ambiguous —
+ * not a repo, no HEAD commit, unreadable/oversized file — fails closed
+ * with an error instead of recording a partial snapshot.
+ */
+
+export interface GitSnapshot {
+  kind: "git";
+  /** Full HEAD commit hash. */
+  head: string;
+  /** Branch name, or undefined when HEAD is detached. */
+  branch?: string;
+  dirty: boolean;
+  /** sha256 over the sorted changed-path records; hash of "" when clean. */
+  dirtyHash: string;
+  /** Number of changed + untracked paths (ignored files excluded). */
+  changedFiles: number;
+}
+
+export interface SnapshotCheck {
+  status: "match" | "mismatch" | "no-recorded-snapshot";
+  matches: boolean;
+  headMatches?: boolean;
+  dirtyMatches?: boolean;
+  recorded?: GitSnapshot;
+  current?: GitSnapshot;
+  reasons: string[];
+}
+
+/** Refuse to hash unbounded content into a checkpoint; fail closed instead. */
+const MAX_HASH_BYTES = 256 * 1024 * 1024;
+
+function git(cwd: string, args: string[]): string {
+  try {
+    return execFileSync("git", ["-C", cwd, ...args], {
+      encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    });
+  } catch (err) {
+    const e = err as { stderr?: string; message: string };
+    throw new Error(`git ${args[0]} failed in ${cwd}: ${(e.stderr || e.message).trim().split("\n")[0]}`);
+  }
+}
+
+function hashFile(path: string, budget: { left: number }): string {
+  const st = lstatSync(path);
+  if (st.isSymbolicLink()) return sha256(`symlink:${readlinkSync(path)}`);
+  if (!st.isFile()) return sha256(`other:${st.mode}`);
+  if (st.size > budget.left) {
+    throw new Error(`refusing to snapshot: changed files exceed ${MAX_HASH_BYTES} bytes to hash (fail-closed, no partial snapshot)`);
+  }
+  budget.left -= st.size;
+  const hash = createHash("sha256");
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+  } finally { closeSync(fd); }
+  return hash.digest("hex");
+}
+
+/** Capture HEAD + dirty-state hash for the repo containing `cwd`. */
+export function captureGitSnapshot(cwd = process.cwd()): GitSnapshot {
+  const root = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
+  const head = git(root, ["rev-parse", "--verify", "HEAD"]).trim();
+  if (!/^[0-9a-f]{40,64}$/.test(head)) throw new Error(`unexpected HEAD value from git: ${head}`);
+  let branch: string | undefined;
+  try {
+    branch = execFileSync("git", ["-C", root, "symbolic-ref", "--quiet", "--short", "HEAD"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }).trim() || undefined;
+  } catch { branch = undefined; } // detached HEAD
+
+  // -z: NUL-separated, no quoting; renames emit "XY new\0old\0".
+  const raw = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  const fields = raw.split("\0").filter((f) => f.length > 0);
+  const records: string[] = [];
+  const budget = { left: MAX_HASH_BYTES };
+  for (let i = 0; i < fields.length; i++) {
+    const entry = fields[i];
+    const code = entry.slice(0, 2);
+    const path = entry.slice(3);
+    if (code.includes("R") || code.includes("C")) i += 1; // skip the old-path field
+    let contentHash: string;
+    try {
+      const st = lstatSync(join(root, path));
+      contentHash = `${(st.mode & 0o777).toString(8)}:${hashFile(join(root, path), budget)}`;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") contentHash = "deleted";
+      else throw err;
+    }
+    records.push(canonical({ code, path, contentHash }));
+  }
+  records.sort();
+  return {
+    kind: "git",
+    head,
+    ...(branch ? { branch } : {}),
+    dirty: records.length > 0,
+    dirtyHash: sha256(records.join("\n")),
+    changedFiles: records.length,
+  };
+}
+
+/** Validate an untrusted recorded snapshot (e.g. from event data). */
+export function parseGitSnapshot(value: unknown): GitSnapshot {
+  const v = value as Partial<GitSnapshot> | null;
+  if (!v || typeof v !== "object" || v.kind !== "git" ||
+      typeof v.head !== "string" || !/^[0-9a-f]{40,64}$/.test(v.head) ||
+      typeof v.dirtyHash !== "string" || !/^[0-9a-f]{64}$/.test(v.dirtyHash) ||
+      typeof v.dirty !== "boolean" || typeof v.changedFiles !== "number") {
+    throw new Error("invalid recorded git snapshot (fail-closed)");
+  }
+  return {
+    kind: "git", head: v.head,
+    ...(typeof v.branch === "string" && v.branch ? { branch: v.branch } : {}),
+    dirty: v.dirty, dirtyHash: v.dirtyHash, changedFiles: v.changedFiles,
+  };
+}
+
+export function compareGitSnapshot(recorded: GitSnapshot, current: GitSnapshot): SnapshotCheck {
+  const headMatches = recorded.head === current.head;
+  const dirtyMatches = recorded.dirtyHash === current.dirtyHash;
+  const reasons: string[] = [];
+  if (!headMatches) reasons.push(`HEAD moved: recorded ${recorded.head.slice(0, 12)}, current ${current.head.slice(0, 12)}`);
+  if (!dirtyMatches) {
+    reasons.push(`worktree dirty state differs: recorded ${recorded.changedFiles} changed file(s), current ${current.changedFiles}`);
+  }
+  if (headMatches && dirtyMatches) reasons.push("worktree matches the recorded snapshot (HEAD + dirty state)");
+  return {
+    status: headMatches && dirtyMatches ? "match" : "mismatch",
+    matches: headMatches && dirtyMatches,
+    headMatches, dirtyMatches, recorded, current, reasons,
+  };
+}
+
+/** Capture the current snapshot and compare it with a recorded one. */
+export function verifyGitSnapshot(recorded: unknown, cwd = process.cwd()): SnapshotCheck {
+  return compareGitSnapshot(parseGitSnapshot(recorded), captureGitSnapshot(cwd));
+}

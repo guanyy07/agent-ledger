@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased (0.3 — all ROADMAP boxes done, release pending)
+## Unreleased (0.3 + 0.4 — all ROADMAP boxes done, release pending)
+- Replay matrix (0.4): `replayMatrix`/`matrixToMarkdown` + `matrix` CLI
+  (`label=runId` variants, `--md`, `--fail-on`). One baseline diffed
+  against N recorded variants in one ranked table (score/fatal/warn/first
+  fork/tool+write counts); ranking is deterministic, duplicate/empty
+  labels fail closed. Pure function over recorded runs — never re-runs
+  the agent.
+- Deterministic parallel fan-out in replay (0.4): `pairToolCalls` pairs
+  call/result by explicit `callId` (out-of-order results, same-tool
+  batches), FIFO per tool without ids — fixing silent cross-wiring of
+  same-tool parallel calls. `ReplayEngine.callFanOut` matches a batch as
+  a multiset atomically (any miss consumes nothing); orphan results are
+  reported, never served; duplicate in-flight callIds fail closed.
+  `resumePlan` gains `parallelGroups` + `orphanResults`.
+- Git snapshot checkpoints, lite (0.4): `captureGitSnapshot` /
+  `verifyGitSnapshot` + `snapshot`/`checkpoint` CLI. Checkpoints record
+  HEAD + dirty-state hash only (no contents/paths); `fork --git-dir`
+  reports the match in `fork.created`, `--require-snapshot` refuses to
+  fork on mismatch (creating nothing). Worktree is never modified.
+  Tests 32 → 42.
 - Optional SQLite index: `LedgerIndex` + `index` / `query runs|events` CLI.
   `node:sqlite` (Node >= 22.5) loaded lazily, zero runtime deps preserved,
   Node 20 unaffected. JSONL stays the source of truth; the index is a
