@@ -90,3 +90,42 @@ test("invalid run ids are rejected (path traversal)", () => {
   const s = fresh();
   assert.throws(() => s.readMeta("../etc"), /invalid run id/);
 });
+
+test("multi-process appends to one run keep a single valid chain", async () => {
+  const { spawn } = await import("node:child_process");
+  const s = fresh();
+  const r = s.createRun("contended");
+  const storeUrl = new URL("../src/store.js", import.meta.url).href;
+  const child = (n: number) => new Promise<void>((resolve, reject) => {
+    const code = `import { LedgerStore } from ${JSON.stringify(storeUrl)};
+      const s = new LedgerStore(${JSON.stringify(s.root)});
+      for (let i = 0; i < 15; i++) s.append(${JSON.stringify(r.runId)}, "note", { worker: ${n}, i });`;
+    const p = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    p.stderr.on("data", (d) => { err += d; });
+    p.on("exit", (c) => (c === 0 ? resolve() : reject(new Error(`worker ${n} exit ${c}: ${err}`))));
+  });
+  await Promise.all([0, 1, 2, 3].map(child));
+  const v = s.verify(r.runId);
+  assert.equal(v.ok, true, v.reason);
+  assert.equal(v.events, 1 + 4 * 15);
+  const seqs = s.readEvents(r.runId).map((e) => e.seq);
+  assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
+  assert.equal(new Set(seqs).size, seqs.length);
+});
+
+test("append lock: fresh lock fails closed, stale lock is stolen, lock released after append", async () => {
+  const { existsSync, utimesSync } = await import("node:fs");
+  const s = new LedgerStore(mkdtempSync(join(tmpdir(), "aledger-")), { lockTimeoutMs: 150, lockStaleMs: 1_000 });
+  const r = s.createRun("locked");
+  const lockPath = join(s.root, "runs", r.runId, ".append.lock");
+  assert.equal(existsSync(lockPath), false); // released after createRun's append
+  writeFileSync(lockPath, "999999 held\n");
+  assert.throws(() => s.append(r.runId, "note", {}), /locked by another process/);
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, old, old);
+  const e = s.append(r.runId, "note", { after: "steal" });
+  assert.equal(e.seq, 1);
+  assert.equal(existsSync(lockPath), false);
+  assert.equal(s.verify(r.runId).ok, true);
+});

@@ -1,5 +1,10 @@
 # agent-ledger
 
+<p align="center"><img src="docs/assets/hero.png" alt="agent-ledger" width="100%"></p>
+
+<p align="center"><a href="https://guanyy07.github.io/agent-ledger/"><b>Website</b></a> · <a href="docs/assets/demo.gif">Demo GIF</a></p>
+
+<p align="center"><img src="docs/assets/demo.gif" alt="agent-ledger demo" width="100%"></p>
 > **Local-first agent execution & replay platform.** Every LLM/MCP call your
 > agent makes is appended to a hash-chained event ledger on your own machine.
 > Gate tool calls with policy, fork a run at any checkpoint, resume without

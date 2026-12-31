@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, redact, sha256 } from "./hash.js";
@@ -27,13 +27,62 @@ export function eventHash(e: Omit<LedgerEvent, "hash">): string {
   return sha256(canonical(e));
 }
 
+export interface StoreOptions {
+  /** Max wait for a per-run append lock before failing closed. Default 5000. */
+  lockTimeoutMs?: number;
+  /** A lock older than this is treated as abandoned (holder crashed). Default 30000. */
+  lockStaleMs?: number;
+}
+
 export class LedgerStore {
   readonly root: string;
+  private readonly lockTimeoutMs: number;
+  private readonly lockStaleMs: number;
 
-  constructor(root = process.env.AGENT_LEDGER_HOME ?? ".agent-ledger") {
+  constructor(root = process.env.AGENT_LEDGER_HOME ?? ".agent-ledger", opts: StoreOptions = {}) {
     this.root = root;
+    this.lockTimeoutMs = opts.lockTimeoutMs ?? 5_000;
+    this.lockStaleMs = opts.lockStaleMs ?? 30_000;
     mkdirSync(join(root, "runs"), { recursive: true });
     mkdirSync(join(root, "approvals"), { recursive: true });
+  }
+
+  /**
+   * Per-run advisory lock (`runs/<id>/.append.lock`, O_EXCL create) so two
+   * processes appending to the same run cannot both read the same headHash
+   * and fork the chain / duplicate a seq. Fail-closed: on timeout we throw
+   * rather than append unlocked. A lock older than lockStaleMs is stolen
+   * (holder presumably crashed mid-append; verify() will surface any tear).
+   */
+  private withRunLock<T>(runId: string, fn: () => T): T {
+    const lockPath = join(this.runDir(runId), ".append.lock");
+    const deadline = Date.now() + this.lockTimeoutMs;
+    let fd: number | undefined;
+    for (;;) {
+      try {
+        fd = openSync(lockPath, "wx");
+        writeSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > this.lockStaleMs) {
+            unlinkSync(lockPath); // abandoned; retry create (still O_EXCL)
+            continue;
+          }
+        } catch { continue; } // lock vanished between checks; retry
+        if (Date.now() >= deadline) {
+          throw new Error(`run ${runId} is locked by another process (timed out after ${this.lockTimeoutMs}ms); refusing to append unlocked`);
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      closeSync(fd);
+      try { unlinkSync(lockPath); } catch { /* already stolen/removed */ }
+    }
   }
 
   private runDir(runId: string): string {
@@ -59,7 +108,7 @@ export class LedgerStore {
 
   private writeMeta(meta: RunMeta): void {
     const path = join(this.runDir(meta.runId), "meta.json");
-    const tmp = `${path}.tmp`;
+    const tmp = `${path}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
     writeFileSync(tmp, JSON.stringify(meta, null, 2) + "\n");
     renameSync(tmp, path); // atomic on POSIX & Windows (same volume)
   }
@@ -98,6 +147,10 @@ export class LedgerStore {
    * disk. The append is a single write of one line (the WAL unit).
    */
   append(runId: string, kind: EventKind, data: Record<string, unknown> = {}, tool?: string): LedgerEvent {
+    return this.withRunLock(runId, () => this.appendLocked(runId, kind, data, tool));
+  }
+
+  private appendLocked(runId: string, kind: EventKind, data: Record<string, unknown> = {}, tool?: string): LedgerEvent {
     const meta = this.readMeta(runId);
     const base: Omit<LedgerEvent, "hash"> = {
       seq: meta.eventCount,

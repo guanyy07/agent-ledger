@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (0.3 in progress)
+- Multi-process append safety: per-run O_EXCL lockfile serializes seq/head
+  allocation across processes (proxy + CLI + console can append to one run
+  concurrently); fail-closed on lock timeout, stale locks (>30s) stolen.
+  `LedgerStore` accepts `{ lockTimeoutMs, lockStaleMs }`. Tests 23 → 25,
+  including a 4-process × 15-append contention test.
+
 ## 0.2.0 — 2026-12-31
 Make it pleasant to live in (ROADMAP 0.2, all boxes):
 - `wrapFetch` recorder for OpenAI-compatible / Anthropic endpoints; SSE

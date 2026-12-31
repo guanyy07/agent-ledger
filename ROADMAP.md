@@ -30,7 +30,8 @@
 - [ ] Optional SQLite index (`node:sqlite`) over the JSONL log for fast
       queries across thousands of runs; JSONL stays the source of truth
 - [ ] Compaction / archival of old runs into bundles
-- [ ] Multi-process append safety (lockfile + seq allocation)
+- [x] Multi-process append safety (per-run O_EXCL lockfile around seq/head
+      allocation, fail-closed on timeout, stale-lock stealing)
 
 ## 0.4 — Deeper replay
 - [ ] Filesystem/Git snapshot checkpoints (fork = ledger prefix + worktree)
