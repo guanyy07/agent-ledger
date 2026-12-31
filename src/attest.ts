@@ -9,6 +9,7 @@ import {
 import { dirname } from "node:path";
 import { canonical, hashValue } from "./hash.js";
 import { parsePolicy } from "./policy.js";
+import { checkRedactionConsistency } from "./redaction.js";
 import { eventHash, type LedgerStore } from "./store.js";
 import type { LedgerEvent, Policy, ReplayBundle } from "./types.js";
 
@@ -64,6 +65,18 @@ export interface AttestationPayload {
    * for the run / supplied at signing. Null is explicit: never invented.
    */
   policyHash: string | null;
+  /**
+   * Fingerprint of the redaction profile the run was recorded under
+   * (see redaction.ts), or null when the run predates profiles and has
+   * no recorded rules — explicit, never invented. Optional in the type
+   * only for backward compatibility: attestations signed before this
+   * field existed do not carry it, and verification must not add it
+   * before checking the signature (the payload is what's signed). New
+   * signatures always include it (string or null). When present, it is
+   * compared against the target run/bundle; when absent, redaction is
+   * simply not bound by that attestation (reported as a warning).
+   */
+  redactionFingerprint?: string | null;
   /** ISO-8601, asserted by the signer's clock (not a trusted timestamp). */
   signedAt: string;
   /** Full sha256 fingerprint of the public key's DER (SPKI) encoding. */
@@ -273,10 +286,29 @@ function resolvePolicyHash(events: LedgerEvent[], policy?: Policy): string | nul
   return policy ? policyHash(policy) : recordedPolicyHash(events);
 }
 
+/**
+ * The redaction fingerprint a run/bundle attests to: its recorded
+ * profile's fingerprint (meta cross-checked against `run.started`), or
+ * null for a legacy run with no recorded profile. An inconsistent meta
+ * is an error, never a silent null — signing/verifying fail closed.
+ * There is deliberately no caller override: the fingerprint comes from
+ * the record, not from whoever is signing.
+ */
+function recordedRedactionFingerprint(
+  meta: { redaction?: unknown }, events: LedgerEvent[],
+): { fingerprint: string | null; error?: string } {
+  const check = checkRedactionConsistency(meta, events);
+  if (check.error) return { fingerprint: null, error: check.error };
+  return { fingerprint: check.record?.fingerprint ?? null };
+}
+
 // ---- signing ----
 
 function buildAttestation(
-  fields: { runId: string; headHash: string; eventCount: number; policyHash: string | null },
+  fields: {
+    runId: string; headHash: string; eventCount: number;
+    policyHash: string | null; redactionFingerprint: string | null;
+  },
   privateKey: KeyObject,
   opts: SignOptions,
 ): Attestation {
@@ -288,7 +320,8 @@ function buildAttestation(
   const payload: AttestationPayload = {
     format: ATTESTATION_FORMAT, version: 1,
     runId: fields.runId, headHash: fields.headHash, eventCount: fields.eventCount,
-    policyHash: fields.policyHash, signedAt, keyId, signer,
+    policyHash: fields.policyHash, redactionFingerprint: fields.redactionFingerprint,
+    signedAt, keyId, signer,
   };
   const signature = cryptoSign(null, Buffer.from(canonical(payload), "utf8"), privateKey);
   return { payload, algorithm: "ed25519", publicKey: pem, signature: signature.toString("base64") };
@@ -308,8 +341,16 @@ export function signRun(
   }
   const meta = store.readMeta(runId);
   const events = store.readEvents(runId);
+  const redaction = recordedRedactionFingerprint(meta, events);
+  if (redaction.error) {
+    throw new Error(`refusing to sign run ${runId}: ${redaction.error}`);
+  }
   return buildAttestation(
-    { runId, headHash: meta.headHash, eventCount: events.length, policyHash: resolvePolicyHash(events, opts.policy) },
+    {
+      runId, headHash: meta.headHash, eventCount: events.length,
+      policyHash: resolvePolicyHash(events, opts.policy),
+      redactionFingerprint: redaction.fingerprint,
+    },
     privateKey, opts,
   );
 }
@@ -340,6 +381,8 @@ export function verifyBundleIntegrity(bundle: ReplayBundle): { ok: boolean; reas
   if (bundle.meta.eventCount !== bundle.events.length) {
     reasons.push("meta eventCount does not match bundle log length");
   }
+  const redaction = checkRedactionConsistency(bundle.meta, bundle.events);
+  if (redaction.error) reasons.push(redaction.error);
   return { ok: reasons.length === 0, reasons };
 }
 
@@ -366,8 +409,16 @@ export function signBundle(bundle: ReplayBundle, privateKey: KeyObject, opts: Si
   } else {
     ph = resolvePolicyHash(bundle.events, opts.policy);
   }
+  const redaction = recordedRedactionFingerprint(bundle.meta, bundle.events);
+  if (redaction.error) {
+    throw new Error(`refusing to sign bundle: ${redaction.error}`);
+  }
   return buildAttestation(
-    { runId: bundle.meta.runId, headHash: bundle.meta.headHash, eventCount: bundle.events.length, policyHash: ph },
+    {
+      runId: bundle.meta.runId, headHash: bundle.meta.headHash,
+      eventCount: bundle.events.length, policyHash: ph,
+      redactionFingerprint: redaction.fingerprint,
+    },
     privateKey, opts,
   );
 }
@@ -417,7 +468,7 @@ export function parseAttestation(input: unknown): Attestation {
   if (!isRecord(raw.payload)) throw new Error("attestation payload must be an object");
   const p = raw.payload;
   assertNoUnknownFields(p,
-    ["format", "version", "runId", "headHash", "eventCount", "policyHash", "signedAt", "keyId", "signer"],
+    ["format", "version", "runId", "headHash", "eventCount", "policyHash", "redactionFingerprint", "signedAt", "keyId", "signer"],
     "attestation payload");
   if (p.format !== ATTESTATION_FORMAT) throw new Error(`unsupported attestation format: ${String(p.format)}`);
   if (p.version !== 1) throw new Error(`unsupported attestation version: ${String(p.version)} (this build reads 1)`);
@@ -430,6 +481,13 @@ export function parseAttestation(input: unknown): Attestation {
   }
   if (p.policyHash !== null && (typeof p.policyHash !== "string" || !HASH_RE.test(p.policyHash))) {
     throw new Error("attestation payload policyHash must be null or a sha256 hex digest");
+  }
+  // Optional for backward compatibility (pre-profile attestations omit
+  // it). When present it must be null or a fingerprint; when absent the
+  // payload is left exactly as signed — never backfilled before verify.
+  if (p.redactionFingerprint !== undefined && p.redactionFingerprint !== null
+    && (typeof p.redactionFingerprint !== "string" || !HASH_RE.test(p.redactionFingerprint))) {
+    throw new Error("attestation payload redactionFingerprint must be null or a sha256 hex digest");
   }
   if (typeof p.signedAt !== "string" || Number.isNaN(Date.parse(p.signedAt))) {
     throw new Error("attestation payload signedAt must be an ISO-8601 timestamp");
@@ -457,6 +515,9 @@ interface TargetState {
   policyHash: string | null;
   /** True when the caller/target provided a policy to compare against. */
   policyKnown: boolean;
+  /** Recorded redaction profile fingerprint of the target, or null for a
+   *  legacy run with no recorded profile. */
+  redactionFingerprint: string | null;
   /** Integrity failures of the target itself (broken chain / bundle hash). */
   integrityReasons: string[];
 }
@@ -513,6 +574,19 @@ function verifyCore(attestation: unknown, target: TargetState, opts: VerifyAttes
       ? "attestation was signed with no policy (policyHash=null) but a policy is now claimed for this run"
       : "policy hash mismatch: the supplied/recorded policy is not the attested policy");
   }
+  if (payload.redactionFingerprint === undefined) {
+    // Signed before redaction profiles were bound into attestations: the
+    // signature is still checked over the payload exactly as signed, but
+    // what was hidden is not attested. Say so; don't fail a valid old
+    // signature, and don't pretend it binds the rules.
+    warnings.push("attestation predates redaction profiles — redaction rules are not bound by this signature");
+  } else if (payload.redactionFingerprint !== target.redactionFingerprint) {
+    mismatches.push(payload.redactionFingerprint === null
+      ? "attestation was signed for a run with no recorded redaction profile (redactionFingerprint=null) but the target now records one"
+      : target.redactionFingerprint === null
+        ? "attestation binds a redaction profile fingerprint but the target records no redaction profile"
+        : `redaction profile fingerprint mismatch: attested ${payload.redactionFingerprint.slice(0, 12)}…, current ${target.redactionFingerprint.slice(0, 12)}…`);
+  }
   if (mismatches.length) {
     return { ...base, status: "mismatch", ok: false, warnings, reasons: mismatches };
   }
@@ -557,10 +631,15 @@ export function verifyRunAttestation(
   const events = store.readEvents(runId);
   const check = store.verify(runId);
   const resolved = resolvePolicyHash(events, opts.policy);
+  const redaction = recordedRedactionFingerprint(meta, events);
   return verifyCore(attestation, {
     runId, headHash: meta.headHash, eventCount: events.length,
     policyHash: resolved, policyKnown: resolved !== null,
-    integrityReasons: check.ok ? [] : [`run hash chain does not verify (${check.reason ?? "broken"})`],
+    redactionFingerprint: redaction.fingerprint,
+    integrityReasons: [
+      ...(check.ok ? [] : [`run hash chain does not verify (${check.reason ?? "broken"})`]),
+      ...(redaction.error ? [redaction.error] : []),
+    ],
   }, opts);
 }
 
@@ -589,6 +668,9 @@ export function verifyAttestationAgainstBundle(
   return verifyCore(attestation, {
     runId: bundle.meta.runId, headHash: bundle.meta.headHash, eventCount: bundle.events.length,
     policyHash: resolved, policyKnown: resolved !== null,
+    // Bundle integrity already includes the redaction consistency check;
+    // the fingerprint itself is read from the (validated) record.
+    redactionFingerprint: recordedRedactionFingerprint(bundle.meta, bundle.events).fingerprint,
     integrityReasons: integrity.reasons,
   }, opts);
 }

@@ -34,8 +34,8 @@ Kinds: `run.started/finished`, `llm.request/response`, `tool.call/result`,
 `fork.created`, `signal`, `note`.
 
 Appends are single-line writes (the WAL unit). Meta is rewritten via
-write-temp-then-rename. Payloads are redacted before append — see
-`src/hash.ts`.
+write-temp-then-rename. Payloads are redacted before append under the
+run's recorded redaction profile — see `src/redaction.ts`.
 
 ## Fork & resume
 
@@ -95,3 +95,23 @@ stale → rebuild (chain-verified; tampered runs throw
 Consumers: CLI `query --spec|--view` and `views …`, simulator traffic
 selection (`policy simulate --view|--query`, provenance pinned in the
 report), and the console's read-only `/api/views[/:name[/run]]`.
+
+## Redaction profiles (0.5)
+
+`src/redaction.ts` owns the versioned redaction profile
+(`{version: 1, name, secretKeyPatterns, secretValuePatterns}`; key
+patterns case-insensitive, value patterns case-sensitive), its strict
+parser, and its sha256 fingerprint over the canonical profile. The
+parameterised redaction core lives in `src/hash.ts`, which also holds
+the single definition of the default pattern strings — the legacy
+`redact()` and `DEFAULT_REDACTION_PROFILE` compile the same strings, so
+they cannot drift. A run records `{profile, fingerprint}` in
+`meta.json` and a `{name, version, fingerprint}` ref in `run.started`;
+appends redact under the run's profile after re-validating it against
+its fingerprint (fail-closed), forks inherit it, and
+`checkRedactionConsistency` cross-checks meta against the
+`run.started` ref for `verify`, bundle import, the simulator report
+(`redactionProfiles`, with pre-profile runs labelled `legacy-default`)
+and attestation signing/verification (`redactionFingerprint` in the
+signed payload, `null` for legacy runs, absent — and still verifiable —
+in pre-profile attestations).

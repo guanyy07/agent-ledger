@@ -19,6 +19,10 @@ import {
   getView, loadViewStore, parseQuerySpec, queryHash, removeView, saveView, saveViewStore, viewsPath,
   type QuerySpec,
 } from "./query.js";
+import {
+  DEFAULT_REDACTION_PROFILE, parseRedactionProfile, profileRef, redactionFingerprint,
+  type RedactionProfile,
+} from "./redaction.js";
 import { simulatePolicy, simulationToMarkdown, type SimulationSelection } from "./simulate.js";
 import { captureFsSnapshot, captureGitSnapshot } from "./snapshot.js";
 import { serveConsole } from "./server.js";
@@ -35,7 +39,12 @@ const HELP = `agent-ledger — local-first agent execution & replay platform
 
 Usage:
   agent-ledger init                      create .agent-ledger/ + default policy file
-  agent-ledger demo                      record a fake agent run, fork it, diff it
+  agent-ledger demo [--redaction-profile file]
+                     record a fake agent run, fork it, diff it
+  agent-ledger redaction [--profile file]
+                     print a redaction profile + fingerprint as JSON
+                     (default: the built-in profile; --profile validates
+                     and fingerprints a profile file)
   agent-ledger list                      list runs
   agent-ledger show <runId>              timeline + verify + resume plan
   agent-ledger verify <runId>            verify the hash chain
@@ -94,7 +103,7 @@ Usage:
   agent-ledger trust remove <keyId|prefix> [--trust file]
   agent-ledger trust revoke <keyId|prefix> [--reason text] [--trust file]
   agent-ledger trust revoke --public-key <file> [--reason text] [--trust file]
-  agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
+  agent-ledger proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>
   agent-ledger serve [--port 4317]       local web console (127.0.0.1)
 
 Environment: AGENT_LEDGER_HOME overrides the store root (default .agent-ledger).
@@ -108,6 +117,12 @@ function flag(args: string[], name: string): string | undefined {
 function loadPolicy(args: string[]): Policy {
   const file = flag(args, "--policy");
   return file ? parsePolicy(readFileSync(file, "utf8")) : DEFAULT_POLICY;
+}
+
+/** Load + strictly validate a --redaction-profile file, if given. */
+function loadRedactionProfile(args: string[]): RedactionProfile | undefined {
+  const file = flag(args, "--redaction-profile");
+  return file ? parseRedactionProfile(readFileSync(file, "utf8")) : undefined;
 }
 
 /** Positional args, skipping `--flag value` pairs named in valueFlags. */
@@ -177,22 +192,50 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "demo": {
-      const meta = store.createRun("demo-agent", { source: "demo" });
+      const unknownDemo = args.filter((x) => x.startsWith("--") && x !== "--redaction-profile");
+      if (unknownDemo.length || positionals(args, ["--redaction-profile"]).length) {
+        console.error("usage: demo [--redaction-profile file]");
+        return 2;
+      }
+      const demoStore = new LedgerStore(store.root, { redactionProfile: loadRedactionProfile(args) });
+      const meta = demoStore.createRun("demo-agent", { source: "demo" });
       const id = meta.runId;
-      store.append(id, "llm.request", { model: "demo-model", prompt: "summarize the repo and write notes.md" });
-      store.append(id, "tool.call", { args: { path: "README.md" } }, "read_file");
-      store.append(id, "tool.result", { result: { content: "# demo" } }, "read_file");
-      store.append(id, "checkpoint", { label: "after-read" });
-      store.append(id, "tool.call", { args: { path: "notes.md", content: "summary v1" } }, "write_file");
-      store.append(id, "tool.result", { result: { ok: true } }, "write_file");
-      store.append(id, "run.finished", { ok: true });
-      const fork = store.fork(id, 4, "demo-agent (fork: different write)");
-      store.append(fork.runId, "tool.call", { args: { path: "notes.md", content: "summary v2 — drifted" } }, "write_file");
-      store.append(fork.runId, "tool.result", { result: { ok: true } }, "write_file");
-      store.append(fork.runId, "run.finished", { ok: true });
+      demoStore.append(id, "llm.request", { model: "demo-model", prompt: "summarize the repo and write notes.md" });
+      demoStore.append(id, "tool.call", { args: { path: "README.md" } }, "read_file");
+      demoStore.append(id, "tool.result", { result: { content: "# demo" } }, "read_file");
+      demoStore.append(id, "checkpoint", { label: "after-read" });
+      demoStore.append(id, "tool.call", { args: { path: "notes.md", content: "summary v1" } }, "write_file");
+      demoStore.append(id, "tool.result", { result: { ok: true } }, "write_file");
+      demoStore.append(id, "run.finished", { ok: true });
+      const fork = demoStore.fork(id, 4, "demo-agent (fork: different write)");
+      demoStore.append(fork.runId, "tool.call", { args: { path: "notes.md", content: "summary v2 — drifted" } }, "write_file");
+      demoStore.append(fork.runId, "tool.result", { result: { ok: true } }, "write_file");
+      demoStore.append(fork.runId, "run.finished", { ok: true });
       console.log(`baseline: ${id}\nfork:     ${fork.runId}\n`);
-      console.log(diffToMarkdown(diffRuns(store.readEvents(id), store.readEvents(fork.runId))));
+      console.log(diffToMarkdown(diffRuns(demoStore.readEvents(id), demoStore.readEvents(fork.runId))));
       console.log(`console: agent-ledger serve   ·   verify: agent-ledger verify ${id}`);
+      return 0;
+    }
+
+    case "redaction": {
+      const unknown = args.filter((x) => x.startsWith("--") && x !== "--profile");
+      if (unknown.length || positionals(args, ["--profile"]).length) {
+        console.error("usage: redaction [--profile file]");
+        return 2;
+      }
+      const file = flag(args, "--profile");
+      let profile: RedactionProfile;
+      try {
+        profile = file ? parseRedactionProfile(readFileSync(file, "utf8")) : DEFAULT_REDACTION_PROFILE;
+      } catch (err) {
+        console.error(`redaction: ${file ? `bad profile ${file}: ` : ""}${err instanceof Error ? err.message : String(err)}`);
+        return 2;
+      }
+      console.log(JSON.stringify({
+        profile,
+        fingerprint: redactionFingerprint(profile),
+        ref: profileRef(profile),
+      }, null, 2));
       return 0;
     }
 
@@ -595,7 +638,7 @@ async function main(argv: string[]): Promise<number> {
         }
         const baselineFile = flag(args, "--baseline-policy");
         const report = simulatePolicy(
-          ids.map((runId) => ({ runId, events: store.readEvents(runId) })),
+          ids.map((runId) => ({ runId, events: store.readEvents(runId), meta: store.readMeta(runId) })),
           loadPolicy(args),
           {
             ...(baselineFile ? { baselinePolicy: parsePolicy(readFileSync(baselineFile, "utf8")) } : {}),
@@ -783,15 +826,23 @@ async function main(argv: string[]): Promise<number> {
 
     case "proxy": {
       const sep = args.indexOf("--");
-      if (sep < 0 || !args[sep + 1]) { console.error("usage: proxy [--policy file] [--name X] -- <mcp server command...>"); return 2; }
-      const meta = store.createRun(flag(args, "--name") ?? "mcp-proxy-session", { source: "proxy" });
+      if (sep < 0 || !args[sep + 1]) { console.error("usage: proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>"); return 2; }
+      const own = args.slice(0, sep);
+      const unknownProxy = own.filter((x) => x.startsWith("--") &&
+        !["--policy", "--name", "--redaction-profile"].includes(x));
+      if (unknownProxy.length) {
+        console.error(`proxy: unknown flag ${unknownProxy[0]} (refusing to guess)`);
+        return 2;
+      }
+      const proxyStore = new LedgerStore(store.root, { redactionProfile: loadRedactionProfile(own) });
+      const meta = proxyStore.createRun(flag(own, "--name") ?? "mcp-proxy-session", { source: "proxy" });
       console.error(`agent-ledger proxy: run ${meta.runId}, downstream: ${args.slice(sep + 1).join(" ")}`);
       const proxy = new McpProxy({
-        store, runId: meta.runId, policy: loadPolicy(args),
+        store: proxyStore, runId: meta.runId, policy: loadPolicy(own),
         command: args[sep + 1], args: args.slice(sep + 2),
       });
       const code = await proxy.waitExit();
-      store.append(meta.runId, "run.finished", { ok: code === 0, exitCode: code, stats: proxy.stats });
+      proxyStore.append(meta.runId, "run.finished", { ok: code === 0, exitCode: code, stats: proxy.stats });
       return code ?? 0;
     }
 

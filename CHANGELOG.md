@@ -1,6 +1,45 @@
 # Changelog
 
 ## [Unreleased]
+- Redaction profiles (0.5 direction, completing the 0.5 milestone):
+  versioned, fingerprinted redaction rules (`src/redaction.ts` +
+  `./redaction` subpath export). A profile is
+  `{version: 1, name, secretKeyPatterns, secretValuePatterns}` — key
+  patterns matched case-insensitively, value patterns case-sensitively,
+  matching strings replaced wholesale with `[REDACTED:<hash8>]` as
+  before. `parseRedactionProfile` is strict and fail-closed (unknown
+  fields, wrong version, empty/oversized name, non-array/duplicate/
+  invalid/empty-matching patterns throw; ≤32 patterns per list, ≤512
+  chars each; a profile with no patterns, or one that would redact its
+  own recorded identity, is refused). `redactionFingerprint` is sha256
+  over the canonical normalised profile (input field order irrelevant).
+  `DEFAULT_REDACTION_PROFILE` is built from the same pattern strings the
+  legacy hardcoded `redact()` compiles (single definition in
+  `src/hash.ts`, now a parameterised core), so default behaviour is
+  unchanged and `redact`/`containsSecret` keep their API.
+  `LedgerStore` takes `redactionProfile` in options (validated at
+  construction); `createRun` records the full profile + fingerprint in
+  meta (`meta.redaction`) and a `{name, version, fingerprint}` ref in
+  `run.started`. Appends always redact under the run's recorded profile
+  (re-validated against its fingerprint on every append — a hand-edited
+  meta throws, never a silent downgrade), forks inherit the parent
+  profile (legacy parents stay legacy), approvals redact under their
+  run's profile (store profile/default when the run is unknown), and
+  `importBundle` validates profile + fingerprint + `run.started`
+  agreement before writing anything. `verify` cross-checks meta against
+  the `run.started` ref in both directions. Simulator reports carry
+  `redactionProfiles` per run (source `meta` / `run.started` /
+  `legacy-default` for pre-profile runs, whose inferred default rules
+  are labelled as inferred; Markdown gains a `Redaction:` line); CLI
+  `policy simulate` passes run meta. Attestation payloads now sign
+  `redactionFingerprint` (profile fingerprint, or explicit `null` for
+  legacy runs with no recorded rules; taken from the record, no caller
+  override) and verification compares it — attestations signed before
+  the field existed omit it, still verify over the payload exactly as
+  signed (never backfilled), and warn that redaction is not bound.
+  CLI: `redaction [--profile file]` prints profile + fingerprint as
+  JSON (bad profile/unknown flag exits 2); `proxy` and `demo` accept
+  `--redaction-profile file` for the runs they create. Tests 94 → 109.
 - Structured query & saved views (0.5 direction): versioned JSON query
   spec (`parseQuerySpec`/`queryHash` + `./query` subpath export) executed
   over the SQLite index (`LedgerIndex.queryStructured`/`selectRunIds`).

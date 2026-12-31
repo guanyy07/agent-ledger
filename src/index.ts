@@ -13,7 +13,14 @@ export {
 } from "./query.js";
 export type { QuerySpec, QueryWhere, QueryTarget, QueryOrder, QueryDataMatcher, SavedView, ViewStore } from "./query.js";
 export { simulatePolicy, simulationToMarkdown, assertSimulatablePolicy } from "./simulate.js";
-export type { SimulateRunInput, SimulateOptions, SimulationSelection, SimulatedCall, SimulationReport, SimulationSummary, FlipKind } from "./simulate.js";
+export type { SimulateRunInput, SimulateOptions, SimulationSelection, SimulatedCall, SimulationReport, SimulationSummary, FlipKind, RunRedactionProfile } from "./simulate.js";
+export {
+  DEFAULT_REDACTION_PROFILE, parseRedactionProfile, redactionFingerprint,
+  profileRef, redactionRecord, parseRedactionRecord, parseRedactionProfileRef,
+  checkRedactionConsistency, redactWithProfile, containsSecretWithProfile,
+  REDACTION_NAME_MAX, REDACTION_PATTERNS_MAX, REDACTION_PATTERN_MAX_LENGTH,
+} from "./redaction.js";
+export type { RedactionProfile, RedactionProfileRef, RedactionRecord } from "./redaction.js";
 export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, PolicyEngine, resolveArgPath, matchArg } from "./policy.js";
 export { wrapFetch, detectProvider, splitSseChunks } from "./fetch.js";
 export type { WrapFetchOptions } from "./fetch.js";

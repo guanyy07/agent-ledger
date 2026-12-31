@@ -50,7 +50,7 @@
       (callId pairing, FIFO fallback, atomic order-insensitive
       `callFanOut`, orphan results reported and never served)
 
-## 0.5 — Trust & what-if (next milestone)
+## 0.5 — Trust & what-if
 - [x] Policy Impact Simulator: replay a candidate policy over recorded
       history through the live `PolicyEngine` (rate limits on event
       timestamps), diff vs recorded decisions or a baseline policy —
@@ -92,8 +92,29 @@
       `/api/views[/:name[/run]]`. Missing index auto-builds, stale
       auto-refreshes (or refuses with `autoRefresh: false`), tampered
       chains refuse instead of serving stale results
-- [ ] Redaction profiles: versioned, fingerprinted redaction rules so
-      simulator/attestation know exactly what was hidden.
+- [x] Redaction profiles: versioned, fingerprinted redaction rules so
+      simulator/attestation know exactly what was hidden. A profile
+      (`{version: 1, name, secretKeyPatterns, secretValuePatterns}`, key
+      patterns case-insensitive, value patterns case-sensitive) is
+      strictly parsed (unknown fields/invalid regexes/oversized or
+      empty-matching patterns throw; a profile that redacts nothing or
+      hides its own identity is refused) and fingerprinted (sha256 over
+      the canonical profile). The default profile is built from the same
+      pattern strings as the legacy hardcoded redaction, so default
+      behaviour is unchanged. Each run records the full profile +
+      fingerprint in meta and a `{name, version, fingerprint}` ref in
+      `run.started`; appends redact under the run's own profile
+      (re-validated against its fingerprint — hand-edited meta fails
+      closed), forks inherit it, approvals use their run's profile, and
+      bundle import validates it before writing. `verify` cross-checks
+      meta against the `run.started` ref. The simulator reports each
+      run's profile ref (pre-profile runs labelled `legacy-default`,
+      inferred not recorded); attestations sign `redactionFingerprint`
+      (null for legacy runs; pre-field attestations still verify, with a
+      warning). (`parseRedactionProfile`/`redactionFingerprint`/
+      `redactWithProfile` + `./redaction` subpath export;
+      `redaction [--profile file]` CLI; `proxy`/`demo`
+      `--redaction-profile file`)
 
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /

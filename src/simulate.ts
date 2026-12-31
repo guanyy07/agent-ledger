@@ -1,6 +1,10 @@
 import { hashValue } from "./hash.js";
 import { PolicyEngine, globMatch, isWriteTool, parsePolicy } from "./policy.js";
-import type { LedgerEvent, Policy, PolicyDecisionKind } from "./types.js";
+import {
+  DEFAULT_REDACTION_PROFILE, checkRedactionConsistency, parseRedactionProfileRef,
+  profileRef, type RedactionProfileRef,
+} from "./redaction.js";
+import type { LedgerEvent, Policy, PolicyDecisionKind, RunMeta } from "./types.js";
 
 /**
  * Policy Impact Simulator — what-if replay of a candidate policy over
@@ -17,7 +21,9 @@ import type { LedgerEvent, Policy, PolicyDecisionKind } from "./types.js";
  * - Unknown policy fields (typos) throw instead of being silently ignored.
  * - Calls whose args were redacted before disk are `inconclusive` when an
  *   argument-dependent rule could match them: the real args are gone, so
- *   any verdict would be a guess.
+ *   any verdict would be a guess. The report carries each run's redaction
+ *   profile ref (name/version/fingerprint, or `legacy-default` for
+ *   pre-profile runs) so exactly what was hidden is on the record.
  * - Calls with missing/non-object args or no tool name are inconclusive.
  * - If the candidate (or baseline) has rate limits and a run's timestamps
  *   are missing/invalid/non-monotonic, affected calls are inconclusive
@@ -31,6 +37,27 @@ import type { LedgerEvent, Policy, PolicyDecisionKind } from "./types.js";
 export interface SimulateRunInput {
   runId: string;
   events: LedgerEvent[];
+  /**
+   * Run meta, when available: its recorded redaction profile is reported
+   * (and cross-checked against `run.started`). Without meta, the profile
+   * ref is read from `run.started`; with neither, the run is reported as
+   * `legacy-default` (see RunRedactionProfile).
+   */
+  meta?: RunMeta;
+}
+
+/**
+ * Which redaction rules hid a run's secrets, as reported per run.
+ * `source` says how we know: `meta` (full profile recorded in meta,
+ * fingerprint re-validated), `run.started` (only the ref in the log was
+ * available), or `legacy-default` (recorded before profiles existed —
+ * those runs were redacted by the hardcoded rules that are now the
+ * default profile, so the default ref is reported, labelled inferred
+ * rather than recorded).
+ */
+export interface RunRedactionProfile extends RedactionProfileRef {
+  runId: string;
+  source: "meta" | "run.started" | "legacy-default";
 }
 
 export interface SimulateOptions {
@@ -108,6 +135,9 @@ export interface SimulationReport {
   baselineSource: "recorded" | "policy";
   baselinePolicyHash?: string;
   summary: SimulationSummary;
+  /** Redaction profile per simulated run, in input order — exactly what
+   *  was hidden before disk, so `inconclusive` verdicts are attributable. */
+  redactionProfiles: RunRedactionProfile[];
   byTool: Array<{ tool: string; calls: number; flips: number; inconclusive: number }>;
   byRun: Array<{ runId: string; calls: number; flips: number; inconclusive: number }>;
   /** Flipped calls first (loosened writes first), then the rest, in seq order per run. */
@@ -179,6 +209,30 @@ function recordedDecisions(events: LedgerEvent[]): Map<number, PolicyDecisionKin
     }
   }
   return out;
+}
+
+/**
+ * Resolve a run's redaction profile identity, fail-closed: a meta whose
+ * profile does not match its fingerprint or its `run.started` ref throws
+ * instead of being reported as fact.
+ */
+function resolveRunRedaction(run: SimulateRunInput): RunRedactionProfile {
+  if (run.meta) {
+    if (run.meta.runId !== run.runId) {
+      throw new Error(`simulate: meta is for run ${run.meta.runId}, not ${run.runId} (refusing to misattribute its redaction profile)`);
+    }
+    const check = checkRedactionConsistency(run.meta, run.events);
+    if (check.error) throw new Error(`simulate: run ${run.runId}: ${check.error}`);
+    if (check.record) {
+      return { runId: run.runId, ...profileRef(check.record.profile), source: "meta" };
+    }
+    return { runId: run.runId, ...profileRef(DEFAULT_REDACTION_PROFILE), source: "legacy-default" };
+  }
+  const started = run.events.find((e) => e.kind === "run.started");
+  if (started?.data.redaction !== undefined) {
+    return { runId: run.runId, ...parseRedactionProfileRef(started.data.redaction), source: "run.started" };
+  }
+  return { runId: run.runId, ...profileRef(DEFAULT_REDACTION_PROFILE), source: "legacy-default" };
 }
 
 export function simulatePolicy(
@@ -304,10 +358,27 @@ export function simulatePolicy(
     baselineSource: baselinePolicy ? "policy" : "recorded",
     ...(baselinePolicy ? { baselinePolicyHash: hashValue(baselinePolicy) } : {}),
     summary,
+    redactionProfiles: runs.map(resolveRunRedaction),
     byTool: [...byToolMap.values()].sort((a, b) => b.flips - a.flips || b.calls - a.calls),
     byRun: [...byRunMap.values()].sort((a, b) => b.flips - a.flips || b.calls - a.calls),
     calls,
   };
+}
+
+/** Group per-run profile refs for the Markdown header: name vN (fp…) ×k. */
+function redactionSummary(profiles: RunRedactionProfile[]): string {
+  if (!profiles.length) return "no runs";
+  const groups = new Map<string, { label: string; count: number }>();
+  for (const p of profiles) {
+    const key = `${p.fingerprint}|${p.source}`;
+    const label = p.source === "legacy-default"
+      ? `legacy-default (pre-profile runs, default rules inferred)`
+      : `\`${p.name}\` v${p.version} \`${p.fingerprint.slice(0, 12)}…\` (${p.source})`;
+    const g = groups.get(key) ?? { label, count: 0 };
+    g.count += 1;
+    groups.set(key, g);
+  }
+  return [...groups.values()].map((g) => `${g.label} ×${g.count} run(s)`).join(", ");
 }
 
 export function simulationToMarkdown(report: SimulationReport): string {
@@ -321,6 +392,7 @@ export function simulationToMarkdown(report: SimulationReport): string {
     ...(report.selection
       ? [`Traffic selected by ${report.selection.source === "view" ? `saved view \`${report.selection.view}\`` : "structured query"} (query \`${report.selection.queryHash.slice(0, 12)}\`): ${report.selection.runIds.length} run(s).`]
       : []),
+    `Redaction: ${redactionSummary(report.redactionProfiles)}.`,
     "",
     `- **Flips: ${s.flips}** (${s.tightened} tightened, ${s.loosened} loosened) of ${s.compared} compared`,
     `- Newly blocked writes: **${s.newlyBlockedWrites}** · newly allowed writes: **${s.newlyAllowedWrites}**`,

@@ -84,6 +84,10 @@
     "./query": {
       "import": "./dist/src/query.js",
       "types": "./dist/src/query.d.ts"
+    },
+    "./redaction": {
+      "import": "./dist/src/redaction.js",
+      "types": "./dist/src/redaction.d.ts"
     }
   },
   "files": [

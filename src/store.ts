@@ -1,7 +1,12 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { canonical, hashValue, redact, sha256 } from "./hash.js";
+import { canonical, hashValue, sha256 } from "./hash.js";
+import {
+  DEFAULT_REDACTION_PROFILE, checkRedactionConsistency, parseRedactionProfile,
+  parseRedactionRecord, profileRef, redactWithProfile, redactionRecord,
+  type RedactionProfile,
+} from "./redaction.js";
 import { captureFsSnapshot, captureGitSnapshot, compareFsSnapshot, compareGitSnapshot, materializeGitSnapshot, parseFsSnapshot, parseGitSnapshot, type FsSnapshot, type FsSnapshotCheck, type GitSnapshot, type MaterializeResult, type SnapshotCheck } from "./snapshot.js";
 import type { ApprovalRequest, EventKind, LedgerEvent, Policy, ReplayBundle, RunMeta } from "./types.js";
 
@@ -57,10 +62,20 @@ export interface StoreOptions {
   lockTimeoutMs?: number;
   /** A lock older than this is treated as abandoned (holder crashed). Default 30000. */
   lockStaleMs?: number;
+  /**
+   * Redaction profile for runs created through this store (validated in
+   * the constructor; invalid profiles throw). Recorded in each new run's
+   * meta and `run.started` event. Appends to an existing run always use
+   * *that run's* recorded profile — this option never re-rules history.
+   * Default: DEFAULT_REDACTION_PROFILE (the legacy hardcoded rules).
+   */
+  redactionProfile?: RedactionProfile;
 }
 
 export class LedgerStore {
   readonly root: string;
+  /** Normalised profile for new runs, when one was supplied. */
+  readonly redactionProfile?: RedactionProfile;
   private readonly lockTimeoutMs: number;
   private readonly lockStaleMs: number;
 
@@ -68,6 +83,10 @@ export class LedgerStore {
     this.root = root;
     this.lockTimeoutMs = opts.lockTimeoutMs ?? 5_000;
     this.lockStaleMs = opts.lockStaleMs ?? 30_000;
+    // Validate eagerly: a malformed profile must fail at construction,
+    // not halfway through recording a run.
+    this.redactionProfile = opts.redactionProfile
+      ? parseRedactionProfile(opts.redactionProfile) : undefined;
     mkdirSync(join(root, "runs"), { recursive: true });
     mkdirSync(join(root, "approvals"), { recursive: true });
     mkdirSync(join(root, "archives"), { recursive: true });
@@ -121,14 +140,18 @@ export class LedgerStore {
     if (existsSync(dir)) throw new Error(`run already exists: ${runId}`);
     mkdirSync(dir, { recursive: true });
     const now = new Date().toISOString();
+    // Record exactly which redaction rules this run lives under: full
+    // profile + fingerprint in meta, compact ref in run.started (below).
+    const record = redactionRecord(this.redactionProfile ?? DEFAULT_REDACTION_PROFILE);
     const meta: RunMeta = {
       schemaVersion: 1,
       runId, name, status: "running", createdAt: now, updatedAt: now,
       eventCount: 0, headHash: "genesis", labels,
+      redaction: record,
     };
     writeFileSync(join(dir, "events.jsonl"), "");
     this.writeMeta(meta);
-    this.append(runId, "run.started", { name, labels });
+    this.append(runId, "run.started", { name, labels, redaction: profileRef(record.profile) });
     return this.readMeta(runId);
   }
 
@@ -145,6 +168,17 @@ export class LedgerStore {
     const meta = JSON.parse(readFileSync(path, "utf8")) as RunMeta;
     if ((meta.schemaVersion ?? 1) > 1) throw new Error(`unsupported ledger schemaVersion ${meta.schemaVersion} (this build reads <= 1)`);
     return meta;
+  }
+
+  /**
+   * The redaction profile a run's appends must use: its recorded profile
+   * (re-validated against its fingerprint — a hand-edited meta throws
+   * here, fail-closed, never a silent downgrade to default rules), or
+   * the default profile for legacy runs recorded before profiles.
+   */
+  profileForMeta(meta: RunMeta): RedactionProfile {
+    if (meta.redaction === undefined) return DEFAULT_REDACTION_PROFILE;
+    return parseRedactionRecord(meta.redaction).profile;
   }
 
   listRuns(): RunMeta[] {
@@ -184,7 +218,9 @@ export class LedgerStore {
       kind,
       ts: new Date().toISOString(),
       ...(tool ? { tool } : {}),
-      data: redact(data) as Record<string, unknown>,
+      // Redact under the run's own recorded profile (validated above via
+      // profileForMeta — a tampered meta throws before anything is written).
+      data: redactWithProfile(data, this.profileForMeta(meta)) as Record<string, unknown>,
       prevHash: meta.headHash,
     };
     const event: LedgerEvent = { ...base, hash: eventHash(base) };
@@ -210,6 +246,8 @@ export class LedgerStore {
     const meta = this.readMeta(runId);
     if (meta.headHash !== prev) return { ok: false, events: events.length, reason: "meta headHash does not match log head" };
     if (meta.eventCount !== events.length) return { ok: false, events: events.length, reason: "meta eventCount does not match log length" };
+    const redaction = checkRedactionConsistency(meta, events);
+    if (redaction.error) return { ok: false, events: events.length, reason: redaction.error };
     return { ok: true, events: events.length };
   }
 
@@ -292,6 +330,12 @@ export class LedgerStore {
 
   fork(runId: string, atSeq?: number, name?: string, opts: ForkOptions = {}): RunMeta {
     const parent = this.readMeta(runId);
+    // The child inherits the parent's redaction profile (its copied prefix
+    // was hidden under those rules). Validate before any side effect: a
+    // tampered parent meta fails closed and creates nothing. Legacy
+    // parents stay legacy — no record is invented for the child.
+    const parentRecord = parent.redaction === undefined
+      ? undefined : parseRedactionRecord(parent.redaction);
     const events = this.readEvents(runId);
     const cut = atSeq ?? events.length - 1;
     if (cut < 0 || cut >= events.length) throw new Error(`fork seq ${cut} out of range 0..${events.length - 1}`);
@@ -337,10 +381,12 @@ export class LedgerStore {
       parentRunId: runId, forkedAtSeq: cut,
       eventCount: kept.length, headHash: prev,
       labels: { ...parent.labels },
+      ...(parentRecord ? { redaction: parentRecord } : {}),
     };
     this.writeMeta(meta);
     this.append(childId, "fork.created", {
       parentRunId: runId, forkedAtSeq: cut,
+      ...(parentRecord ? { redaction: profileRef(parentRecord.profile) } : {}),
       ...(snapshotCheck ? { gitSnapshotCheck: {
         status: snapshotCheck.status, matches: snapshotCheck.matches, reasons: snapshotCheck.reasons,
       } } : {}),
@@ -355,8 +401,16 @@ export class LedgerStore {
   // ---- approvals (file queue shared by proxy, CLI and web console) ----
 
   createApproval(req: Omit<ApprovalRequest, "status" | "requestedAt">): ApprovalRequest {
+    // Redact under the approval's run profile when that run exists (its
+    // meta is re-validated — tampering throws, fail-closed); otherwise
+    // this store's profile, else the default.
+    let profile = this.redactionProfile ?? DEFAULT_REDACTION_PROFILE;
+    if (/^[A-Za-z0-9._-]+$/.test(req.runId)
+      && existsSync(join(this.root, "runs", req.runId, "meta.json"))) {
+      profile = this.profileForMeta(this.readMeta(req.runId));
+    }
     const full: ApprovalRequest = {
-      ...req, args: redact(req.args) as Record<string, unknown>,
+      ...req, args: redactWithProfile(req.args, profile) as Record<string, unknown>,
       status: "pending", requestedAt: new Date().toISOString(),
     };
     writeFileSync(join(this.root, "approvals", `${full.id}.json`), JSON.stringify(full, null, 2) + "\n");
@@ -411,6 +465,14 @@ export class LedgerStore {
     if (hashValue({ meta: bundle.meta, events: bundle.events }) !== bundle.bundleHash) {
       throw new Error("bundle hash mismatch — bundle was modified after export");
     }
+    // A bundle carrying a redaction profile must prove it: strict parse,
+    // fingerprint re-check, and agreement with the run.started ref —
+    // checked before anything is written, so a forged profile (even with
+    // a recomputed bundleHash) is refused, never imported and downgraded.
+    const redaction = checkRedactionConsistency(bundle.meta, bundle.events);
+    if (redaction.error) {
+      throw new Error(`refusing to import bundle: ${redaction.error}`);
+    }
     const runId = opts.asRunId ?? bundle.meta.runId;
     const dir = this.runDir(runId);
     if (existsSync(join(dir, "meta.json"))) throw new Error(`run already exists: ${runId} (pass asRunId to import under a new id)`);
@@ -424,7 +486,10 @@ export class LedgerStore {
       prev = e.hash;
     }
     writeFileSync(join(dir, "events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n") + (events.length ? "\n" : ""));
-    const meta: RunMeta = { ...bundle.meta, runId, eventCount: events.length, headHash: prev };
+    const meta: RunMeta = {
+      ...bundle.meta, runId, eventCount: events.length, headHash: prev,
+      ...(redaction.record ? { redaction: redaction.record } : {}),
+    };
     this.writeMeta(meta);
     const check = this.verify(runId);
     if (!check.ok) throw new Error(`imported run failed verification: ${check.reason}`);

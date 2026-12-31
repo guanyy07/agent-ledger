@@ -98,7 +98,8 @@ agent-ledger attest sign-bundle <bundle.json> [--attach --out file]
 agent-ledger attest verify <runId> <attestation.json> [--trust file] [--allow-untrusted]
 agent-ledger attest verify-bundle <bundle.json> [attestation.json]
 agent-ledger trust add <publicKey.pem> [--label name] | list | remove <keyId> | revoke <keyId> [--reason text]
-agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
+agent-ledger redaction [--profile file]   # profile + fingerprint as JSON (default: built-in)
+agent-ledger proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>
 agent-ledger serve [--port 4317]
 ```
 
@@ -172,7 +173,10 @@ agent-ledger trust revoke <keyId|prefix> --reason "laptop lost"   # permanent
 
 The signed payload is versioned (`agent-ledger/attestation` v1) and
 canonical-JSON serialised — the same serialisation the hash chain uses. It
-carries `runId`, `headHash`, `eventCount`, `policyHash`, `signedAt`, `keyId`
+carries `runId`, `headHash`, `eventCount`, `policyHash`,
+`redactionFingerprint` (the fingerprint of the redaction profile the run
+was recorded under, or `null` for pre-profile runs — see Redaction
+profiles), `signedAt`, `keyId`
 (the full sha256 fingerprint of the public key's DER encoding; a 16-char
 short form is shown for humans, comparisons always use the full fingerprint)
 and an optional signer note. `policyHash` is the hash of the policy supplied
@@ -212,6 +216,90 @@ leak it and anyone can, until verifiers' trust stores revoke it. Revocation
 is permanent (there is deliberately no un-revoke) and only as current as the
 trust store each verifier holds.
 
+
+## Redaction profiles
+
+Secrets are redacted before anything reaches disk — but under *which*
+rules? A **redaction profile** makes that explicit, versioned data instead
+of two hardcoded regexes nobody can see:
+
+```json
+{
+  "version": 1,
+  "name": "strict-internal",
+  "secretKeyPatterns": ["internal[_-]?id", "api[_-]?key"],
+  "secretValuePatterns": ["INT-[0-9]{6}", "sk-[A-Za-z0-9_-]{16,}"]
+}
+```
+
+`secretKeyPatterns` are regex sources matched **case-insensitively**
+against object keys; `secretValuePatterns` are matched
+**case-sensitively** against string values. A matching string is replaced
+wholesale with `[REDACTED:<hash8>]`, exactly as before. The built-in
+**default profile** (`agent-ledger redaction` prints it) is built from the
+same pattern strings the legacy hardcoded redaction compiled, so default
+behaviour is unchanged byte-for-byte — custom profiles are for hiding
+*more* (internal ids, customer references, your own token formats).
+
+Every run records its rules: the full normalised profile plus its
+**fingerprint** (sha256 over the canonical profile; field order
+irrelevant, any rule change changes it) in `meta.json`, and a compact
+`{name, version, fingerprint}` ref in the `run.started` event. Appends
+always redact under the *run's* recorded profile — reopening the store
+with different rules never re-rules history — and forks inherit the
+parent's profile. Approval-queue entries redact under their run's
+profile too. Before each append the stored profile is re-validated
+against its fingerprint: a hand-edited meta fails closed instead of
+silently downgrading to weaker rules, and `verify` (hence export,
+simulate, oracle and signing, which verify first) cross-checks meta
+against the `run.started` ref in both directions. Bundle import applies
+the same checks before writing anything, so a forged profile is refused
+even with a recomputed `bundleHash`.
+
+That record is what the rest of the system reads: the **simulator**
+reports each run's profile ref (`redactionProfiles` in JSON, a
+`Redaction:` line in Markdown) so `inconclusive`-because-redacted is
+attributable to exact rules, and **attestations** sign the profile
+fingerprint (`redactionFingerprint` in the payload) alongside the policy
+hash. Parsing is strict and fail-closed like policy/oracle: unknown
+fields, wrong version, invalid regexes, duplicate/oversized patterns
+(≤32 per list, ≤512 chars each, name ≤64), empty-matching patterns and
+profiles that redact nothing (or their own recorded identity) all throw.
+
+```ts
+import { LedgerStore, parseRedactionProfile } from "agent-ledger";
+import { readFileSync } from "node:fs";
+
+const store = new LedgerStore(".agent-ledger", {
+  redactionProfile: parseRedactionProfile(readFileSync("profile.json", "utf8")),
+});
+const run = store.createRun("my-agent"); // profile recorded in meta + run.started
+```
+
+```bash
+agent-ledger redaction                              # built-in profile + fingerprint (JSON)
+agent-ledger redaction --profile profile.json       # validate + fingerprint a profile file
+agent-ledger proxy --redaction-profile profile.json -- <mcp server command...>
+```
+
+**Legacy runs.** Runs recorded before profiles existed have no recorded
+rules; they were redacted by the hardcoded rules that are now the
+default profile, and they keep appending under it. The simulator labels
+them `legacy-default` — the default ref, explicitly marked *inferred,
+not recorded* — and attestations over them sign
+`redactionFingerprint: null` rather than inventing a fingerprint.
+Attestations signed before the field existed don't carry it at all: they
+still verify (the payload is checked exactly as signed, never
+backfilled), with a warning that redaction is not bound by that
+signature.
+
+**Boundaries.** Redaction is pattern matching, not a proof that no
+secret slipped through — a secret in an unanticipated shape or key name
+is recorded. Profiles are trusted local configuration like policy
+regexes: the size bounds catch accidents, but a pathological pattern can
+still be slow, so only load profiles you wrote or reviewed. The profile
+itself is not secret — it travels with the run and its bundles so
+readers know what was hidden; don't put actual secret values in it.
 
 ## Run oracle & auto-bisect
 

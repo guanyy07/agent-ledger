@@ -8,6 +8,8 @@
  * source of truth.
  */
 
+import type { RedactionRecord } from "./redaction.js";
+
 export type EventKind =
   | "run.started"
   | "run.finished"
@@ -59,6 +61,15 @@ export interface RunMeta {
   /** Hash of the last event, for cheap tamper checks. */
   headHash: string;
   labels: Record<string, string>;
+  /**
+   * Redaction rules this run was recorded under: full profile + its
+   * fingerprint (see redaction.ts). Absent on runs recorded before
+   * profiles existed — those used the hardcoded rules that are now the
+   * default profile, and keep appending under it ("legacy-default").
+   * Appends re-validate profile against fingerprint and fail closed on
+   * mismatch; a present-but-invalid record is never silently downgraded.
+   */
+  redaction?: RedactionRecord;
 }
 
 export type PolicyDecisionKind = "allow" | "deny" | "require_approval";
