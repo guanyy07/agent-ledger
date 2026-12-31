@@ -10,6 +10,7 @@ import type { LedgerStore } from "./store.js";
  * explicitly export a replay bundle.
  *
  *   GET  /                        console UI (runs / timeline / approvals / diff)
+ *   GET  /api/health              run/event/pending-approval counts
  *   GET  /api/runs                run list
  *   GET  /api/runs/:id            meta + events + verify + resume plan
  *   GET  /api/diff?a=<id>&b=<id>  trajectory diff
@@ -22,41 +23,119 @@ export function consoleHtml(): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>agent-ledger console</title>
+<meta name="description" content="Local-first agent execution and replay console">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23fb923c'/><text x='50' y='70' font-size='58' text-anchor='middle' font-family='monospace' font-weight='bold' fill='%23080b14'>a</text></svg>">
 <style>
-:root{color-scheme:light dark}body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:20px;max-width:1100px;margin-inline:auto}
-h1{font-size:20px}h2{font-size:15px;margin-top:28px}table{border-collapse:collapse;width:100%;font-size:13px}
-td,th{border:1px solid #8884;padding:5px 8px;text-align:left;vertical-align:top}tr:hover{background:#8881}
-button{font:inherit;cursor:pointer;padding:2px 10px}.badge{padding:0 6px;border:1px solid #8886;border-radius:8px}
-.fatal{color:#d33;font-weight:bold}.warn{color:#c80}.ok{color:#2a2}pre{overflow:auto;background:#8881;padding:10px;font-size:12px}
-.muted{opacity:.65}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-</style></head><body>
-<h1>agent-ledger <span class="muted">local console</span></h1>
-<div class="row"><button onclick="load()">↻ refresh</button>
-<input id="search" type="search" placeholder="search runs (name / id / label)" oninput="load()">
-<select id="status-filter" onchange="load()"><option value="">any status</option><option>running</option><option>finished</option><option>failed</option><option>forked</option></select>
-<span id="status" class="muted"></span></div>
-<h2>Approvals <span class="muted">(require_approval queue)</span></h2><div id="approvals">…</div>
-<h2>Runs</h2><div id="runs">…</div>
-<h2>Timeline <span id="tl-title" class="muted"></span></h2><div id="timeline" class="muted">select a run</div>
-<h2>Diff</h2>
-<div class="row"><select id="diff-a"></select> → <select id="diff-b"></select>
-<button onclick="runDiff()">diff</button></div><div id="diff"></div>
+:root{color-scheme:dark;--bg:#080b14;--panel:#0d1220;--panel2:#111827;--text:#f1f5f9;--muted:#94a3b8;--line:#1e293b;--accent:#fb923c;--accent2:#f43f5e;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--info:#7dd3fc}
+html[data-theme=light]{color-scheme:light;--bg:#f6f7fb;--panel:#ffffff;--panel2:#f1f5f9;--text:#0f172a;--muted:#64748b;--line:#e2e8f0}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 480px at 88% -10%,rgba(251,146,60,.20),transparent),radial-gradient(700px 420px at -10% 0%,rgba(244,63,94,.14),transparent),var(--bg);color:var(--text);font:15px/1.6 ui-sans-system,system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 22px 64px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.brand{display:flex;gap:14px;align-items:center}.mark{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;font:800 26px ui-monospace,monospace;color:#0b0f1a}
+h1{font-size:26px;margin:0;letter-spacing:-.02em}h1 .muted{font-weight:500}.tagline{color:var(--muted);margin:2px 0 0}
+h2{font-size:17px;margin:0 0 4px}.sub{color:var(--muted);font-size:13px;margin:0 0 14px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:18px;box-shadow:0 18px 50px rgba(0,0,0,.25)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-top:22px}
+.stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:16px 18px}
+.stat b{font-size:28px;display:block;line-height:1.1}.stat span{color:var(--muted);font-size:13px}
+.stat.pending b{color:var(--warn)}.stat.ok b{color:var(--ok)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button,input,select{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 13px}
+button{cursor:pointer;font-weight:600}button:hover{border-color:var(--accent)}
+button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#0b0f1a;border:0}
+button.deny:hover{border-color:var(--bad);color:var(--bad)}
+input[type=search]{min-width:260px;flex:1}
+table{border-collapse:collapse;width:100%;font-size:13.5px}th{color:var(--muted);text-align:left;font-weight:600}
+td,th{border-bottom:1px solid var(--line);padding:8px 10px;vertical-align:top}tr:last-child td{border-bottom:0}
+tbody tr:hover{background:rgba(148,163,184,.07)}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}code{font-size:12.5px;word-break:break-all}
+pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);border-radius:12px;padding:14px;font-size:12.5px}
+.badge{display:inline-block;padding:1px 9px;border-radius:999px;border:1px solid var(--line);font-size:12px;font-weight:700}
+.badge.running{color:var(--info);border-color:var(--info)}.badge.finished{color:var(--ok);border-color:var(--ok)}
+.badge.failed{color:var(--bad);border-color:var(--bad)}.badge.forked{color:var(--warn);border-color:var(--warn)}
+.badge.pending{color:var(--warn);border-color:var(--warn)}.badge.approved{color:var(--ok);border-color:var(--ok)}.badge.denied{color:var(--bad);border-color:var(--bad)}
+.kind{font-family:ui-monospace,monospace;font-size:12px;padding:1px 8px;border-radius:6px;background:rgba(251,146,60,.14);color:var(--accent);white-space:nowrap}
+.fatal{color:var(--bad);font-weight:700}.warn{color:var(--warn)}.ok{color:var(--ok)}.muted{color:var(--muted)}
+.empty{border:1px dashed var(--line);border-radius:12px;padding:22px;text-align:center;color:var(--muted)}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;background:rgba(148,163,184,.12);margin-right:6px;font-size:13px}
+.live{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:13px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(74,222,128,.6);animation:pulse 2s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(74,222,128,0)}100%{box-shadow:0 0 0 0 rgba(74,222,128,0)}}
+@media(prefers-reduced-motion:reduce){.dot{animation:none}}
+@media(max-width:720px){table{font-size:12.5px}td,th{padding:7px 6px}input[type=search]{min-width:160px}}
+</style></head><body><div class="wrap">
+<header>
+  <div class="brand"><div class="mark">a</div><div>
+    <h1>agent-ledger <span class="muted">local console</span></h1>
+    <p class="tagline">What did the agent do, what was it allowed to do, and where did it diverge?</p>
+  </div></div>
+  <div class="row"><span class="live"><span class="dot"></span><span id="status">loading…</span></span>
+  <button onclick="toggleTheme()" title="toggle theme">◐ theme</button>
+  <button class="primary" onclick="load()">↻ refresh</button></div>
+</header>
+
+<div class="stats">
+  <div class="stat"><b id="stat-runs">–</b><span>runs in ledger</span></div>
+  <div class="stat pending"><b id="stat-pending">–</b><span>pending approvals</span></div>
+  <div class="stat ok"><b id="stat-events">–</b><span>events recorded</span></div>
+  <div class="stat"><b>127.0.0.1</b><span>local only · zero deps</span></div>
+</div>
+
+<div class="card">
+  <h2>Approvals</h2><p class="sub">require_approval queue — decisions fail closed on timeout</p>
+  <div id="approvals">…</div>
+</div>
+
+<div class="card">
+  <h2>Runs</h2><p class="sub">hash-chained, append-only, secrets redacted before disk</p>
+  <div class="row" style="margin-bottom:14px">
+    <input id="search" type="search" placeholder="search runs (name / id / label)" oninput="load()">
+    <select id="status-filter" onchange="load()"><option value="">any status</option><option>running</option><option>finished</option><option>failed</option><option>forked</option></select>
+  </div>
+  <div id="runs">…</div>
+</div>
+
+<div class="card">
+  <h2>Timeline <span id="tl-title" class="muted"></span></h2>
+  <p class="sub">live tail via SSE — new events append as they land</p>
+  <div id="timeline" class="empty">select a run above to inspect its timeline</div>
+</div>
+
+<div class="card">
+  <h2>Trajectory diff</h2><p class="sub">first fork point, downstream cascade folded away</p>
+  <div class="row"><select id="diff-a"></select><span class="muted">→</span><select id="diff-b"></select>
+  <button class="primary" onclick="runDiff()">diff</button></div>
+  <div id="diff" style="margin-top:14px"></div>
+</div>
+
+<footer class="muted" style="margin-top:28px;font-size:13px">
+  agent-ledger · local-first agent execution &amp; replay ·
+  <a href="https://github.com/guanyy07/agent-ledger" style="color:var(--accent)">GitHub</a> ·
+  <a href="https://guanyy07.github.io/agent-ledger/" style="color:var(--accent)">website</a>
+</footer>
+</div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function api(path,opts){const r=await fetch(path,opts);if(!r.ok)throw new Error(await r.text());return r.json()}
+function toggleTheme(){const h=document.documentElement;const next=h.dataset.theme==="light"?"dark":"light";h.dataset.theme=next;try{localStorage.setItem("aledger-theme",next)}catch(e){}}
+try{const t=localStorage.getItem("aledger-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}
 let tailSource=null;
 async function load(){
   const q=encodeURIComponent($("search").value||""),st=encodeURIComponent($("status-filter").value||"");
   const [runs,approvals]=await Promise.all([api("/api/runs?q="+q+"&status="+st),api("/api/approvals")]);
-  $("status").textContent=runs.length+" run(s), "+approvals.filter(a=>a.status==="pending").length+" pending approval(s)";
-  $("approvals").innerHTML=approvals.length?("<table><tr><th>id</th><th>tool</th><th>args</th><th>status</th><th></th></tr>"+
-    approvals.map(a=>"<tr><td>"+esc(a.id)+"</td><td>"+esc(a.tool)+"</td><td><code>"+esc(JSON.stringify(a.args))+"</code></td><td>"+esc(a.status)+"</td><td>"+
-    (a.status==="pending"?'<button onclick="decide(\\''+a.id+'\\',true)">approve</button> <button onclick="decide(\\''+a.id+'\\',false)">deny</button>':esc(a.decidedBy||""))+"</td></tr>").join("")+"</table>")
-    :'<span class="muted">none</span>';
-  $("runs").innerHTML=runs.length?("<table><tr><th>run</th><th>name</th><th>status</th><th>events</th><th>parent</th><th></th></tr>"+
-    runs.map(r=>"<tr><td><code>"+esc(r.runId)+"</code></td><td>"+esc(r.name)+"</td><td><span class=badge>"+esc(r.status)+"</span></td><td>"+r.eventCount+"</td><td>"+esc(r.parentRunId?r.parentRunId+" @"+r.forkedAtSeq:"")+'</td><td><button onclick="show(\\''+r.runId+'\\')">timeline</button> <button onclick="fork(\\''+r.runId+'\\')">fork</button></td></tr>').join("")+"</table>")
-    :'<span class="muted">no runs yet — run <code>agent-ledger demo</code> or start the MCP proxy</span>';
+  const pending=approvals.filter(a=>a.status==="pending").length;
+  $("status").textContent=runs.length+" run(s) · "+pending+" pending approval(s)";
+  $("stat-runs").textContent=runs.length;
+  $("stat-pending").textContent=pending;
+  $("stat-events").textContent=runs.reduce((n,r)=>n+(r.eventCount||0),0);
+  $("approvals").innerHTML=approvals.length?("<table><thead><tr><th>id</th><th>tool</th><th>args</th><th>status</th><th></th></tr></thead><tbody>"+
+    approvals.map(a=>"<tr><td><code>"+esc(a.id)+"</code></td><td><span class=kind>"+esc(a.tool)+"</span></td><td><code>"+esc(JSON.stringify(a.args))+"</code></td><td><span class='badge "+esc(a.status)+"'>"+esc(a.status)+"</span></td><td>"+
+    (a.status==="pending"?'<button class="primary" onclick="decide(\''+a.id+'\',true)">approve</button> <button class="deny" onclick="decide(\''+a.id+'\',false)">deny</button>':esc(a.decidedBy||""))+"</td></tr>").join("")+"</tbody></table>")
+    :'<div class="empty">no approvals queued — gated tool calls will appear here</div>';
+  $("runs").innerHTML=runs.length?("<table><thead><tr><th>run</th><th>name</th><th>status</th><th>events</th><th>parent</th><th></th></tr></thead><tbody>"+
+    runs.map(r=>"<tr><td><code>"+esc(r.runId)+"</code></td><td>"+esc(r.name)+"</td><td><span class='badge "+esc(r.status)+"'>"+esc(r.status)+"</span></td><td>"+r.eventCount+"</td><td>"+esc(r.parentRunId?r.parentRunId+" @"+r.forkedAtSeq:"—")+'</td><td><button onclick="show(\''+r.runId+'\')">timeline</button> <button onclick="fork(\''+r.runId+'\')">fork</button></td></tr>').join("")+"</tbody></table>")
+    :'<div class="empty">no runs yet — run <code>agent-ledger demo</code> or start the MCP proxy</div>';
   for(const id of ["diff-a","diff-b"]){const sel=$(id);const cur=sel.value;
     sel.innerHTML=runs.map(r=>'<option value="'+esc(r.runId)+'">'+esc(r.name)+" ("+esc(r.runId)+")</option>").join("");
     if(cur)sel.value=cur;}
@@ -64,28 +143,30 @@ async function load(){
 }
 async function decide(id,granted){await api("/api/approvals/"+id,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({granted})});load()}
 async function fork(id){const r=await api("/api/runs/"+id+"/fork",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});await load();show(r.runId)}
+function eventRow(e){return "<tr><td>"+e.seq+"</td><td><span class=kind>"+esc(e.kind)+"</span></td><td>"+esc(e.tool||"")+"</td><td><code>"+esc(JSON.stringify(e.data))+"</code></td><td class=muted><code>"+esc(e.hash.slice(0,8))+"</code></td></tr>"}
 async function show(id){
   if(tailSource){tailSource.close();tailSource=null}
   const d=await api("/api/runs/"+id);
-  // Live tail: append new events as they land (SSE, capped server-side).
   tailSource=new EventSource("/api/runs/"+encodeURIComponent(id)+"/stream?after="+(d.events.length?d.events[d.events.length-1].seq:-1));
-  tailSource.onmessage=ev=>{const e=JSON.parse(ev.data);const t=$("timeline").querySelector("table");
-    if(t){const tr=document.createElement("tr");tr.innerHTML="<td>"+e.seq+"</td><td>"+esc(e.kind)+"</td><td>"+esc(e.tool||"")+"</td><td><code>"+esc(JSON.stringify(e.data))+"</code></td><td class=muted>"+esc(e.hash.slice(0,8))+"</td>";t.appendChild(tr)}};
+  tailSource.onmessage=ev=>{const e=JSON.parse(ev.data);const t=$("timeline").querySelector("tbody");
+    if(t){const tr=document.createElement("tr");tr.innerHTML=eventRow(e).slice(4,-5);t.appendChild(tr)}};
   $("tl-title").textContent="— "+d.meta.name+" ("+id+") · chain "+(d.verify.ok?"✓ verified":"✗ "+d.verify.reason);
-  $("timeline").innerHTML="<table><tr><th>seq</th><th>kind</th><th>tool</th><th>data</th><th>hash</th></tr>"+
-    d.events.map(e=>"<tr><td>"+e.seq+"</td><td>"+esc(e.kind)+"</td><td>"+esc(e.tool||"")+"</td><td><code>"+esc(JSON.stringify(e.data))+"</code></td><td class=muted>"+esc(e.hash.slice(0,8))+"</td></tr>").join("")+"</table>"+
+  $("timeline").className="";
+  $("timeline").innerHTML="<table><thead><tr><th>seq</th><th>kind</th><th>tool</th><th>data</th><th>hash</th></tr></thead><tbody>"+
+    d.events.map(eventRow).join("")+"</tbody></table>"+
     "<h3>Resume plan</h3><pre>"+esc(JSON.stringify(d.resume,null,2))+"</pre>";
 }
 async function runDiff(){
   const d=await api("/api/diff?a="+encodeURIComponent($("diff-a").value)+"&b="+encodeURIComponent($("diff-b").value));
-  $("diff").innerHTML="<p>"+(d.identical?'<span class=ok>identical</span>':"first fork: <b>"+esc(d.firstFork.kind)+"</b> "+esc(d.firstFork.detail))+
-    " · signal score "+d.signals.score+" · fatal "+d.summary.fatal+" · warn "+d.summary.warn+"</p>"+
-    "<table><tr><th>baseline</th><th>kind / severity</th><th>candidate</th><th>detail</th></tr>"+
-    d.entries.map(e=>"<tr><td>"+(e.baselineSeq??"—")+" "+esc(e.tool||"")+'</td><td class="'+esc(e.severity)+'">'+esc(e.kind)+" / "+esc(e.severity)+"</td><td>"+(e.candidateSeq??"—")+" "+esc(e.tool||"")+"</td><td>"+esc(e.detail)+"</td></tr>").join("")+"</table>";
+  $("diff").innerHTML="<p>"+(d.identical?'<span class="pill ok">identical trajectory</span>':"<span class='pill fatal'>first fork: "+esc(d.firstFork.kind)+"</span> "+esc(d.firstFork.detail))+
+    ' <span class="pill">signal '+d.signals.score+'</span><span class="pill fatal">fatal '+d.summary.fatal+'</span><span class="pill warn">warn '+d.summary.warn+"</span></p>"+
+    "<table><thead><tr><th>baseline</th><th>kind / severity</th><th>candidate</th><th>detail</th></tr></thead><tbody>"+
+    d.entries.map(e=>"<tr><td>"+(e.baselineSeq??"—")+" "+esc(e.tool||"")+'</td><td class="'+esc(e.severity)+'">'+esc(e.kind)+" / "+esc(e.severity)+"</td><td>"+(e.candidateSeq??"—")+" "+esc(e.tool||"")+"</td><td>"+esc(e.detail)+"</td></tr>").join("")+"</tbody></table>";
 }
 load().catch(e=>{$("status").textContent="error: "+e.message});
 </script></body></html>`;
 }
+
 
 export function createConsoleServer(store: LedgerStore): Server {
   return createServer((req, res) => {
@@ -102,8 +183,15 @@ export function createConsoleServer(store: LedgerStore): Server {
     void (async () => {
       try {
         if (req.method === "GET" && url.pathname === "/") {
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8",
+            "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+            "content-security-policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'" });
           res.end(consoleHtml());
+        } else if (req.method === "GET" && url.pathname === "/api/health") {
+          const runs = store.listRuns();
+          json(200, { ok: true, runs: runs.length,
+            events: runs.reduce((n, r) => n + r.eventCount, 0),
+            pendingApprovals: store.listApprovals("pending").length });
         } else if (req.method === "GET" && url.pathname === "/api/runs") {
           const q = (url.searchParams.get("q") ?? "").toLowerCase().slice(0, 200);
           const status = url.searchParams.get("status") ?? "";
