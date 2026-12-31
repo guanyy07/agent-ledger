@@ -1,8 +1,8 @@
 export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo, type ForkOptions } from "./store.js";
 export { replayMatrix, matrixToMarkdown } from "./matrix.js";
 export type { MatrixVariant, MatrixRow, ReplayMatrix } from "./matrix.js";
-export { captureGitSnapshot, compareGitSnapshot, verifyGitSnapshot, parseGitSnapshot } from "./snapshot.js";
-export type { GitSnapshot, SnapshotCheck } from "./snapshot.js";
+export { captureGitSnapshot, compareGitSnapshot, verifyGitSnapshot, parseGitSnapshot, captureFsSnapshot, compareFsSnapshot, verifyFsSnapshot, parseFsSnapshot } from "./snapshot.js";
+export type { GitSnapshot, SnapshotCheck, FsSnapshot, FsSnapshotCheck, FsSnapshotOptions } from "./snapshot.js";
 export { LedgerIndex, sqliteAvailable } from "./sqlite-index.js";
 export type { IndexStats, RunQuery, EventQuery, IndexedEvent } from "./sqlite-index.js";
 export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, PolicyEngine, resolveArgPath, matchArg } from "./policy.js";

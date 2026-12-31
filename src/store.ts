@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, redact, sha256 } from "./hash.js";
-import { captureGitSnapshot, compareGitSnapshot, parseGitSnapshot, type GitSnapshot, type SnapshotCheck } from "./snapshot.js";
+import { captureFsSnapshot, captureGitSnapshot, compareFsSnapshot, compareGitSnapshot, parseFsSnapshot, parseGitSnapshot, type FsSnapshot, type FsSnapshotCheck, type GitSnapshot, type SnapshotCheck } from "./snapshot.js";
 import type { ApprovalRequest, EventKind, LedgerEvent, Policy, ReplayBundle, RunMeta } from "./types.js";
 
 /**
@@ -219,11 +219,37 @@ export class LedgerStore {
    * verify/report whether the worktree still matches. The worktree is
    * never modified by checkpointing or forking (lite snapshots, 0.4).
    */
-  checkpoint(runId: string, label: string, opts: { cwd?: string; snapshot?: GitSnapshot } = {}): LedgerEvent {
+  checkpoint(runId: string, label: string, opts: { cwd?: string; snapshot?: GitSnapshot; fsDir?: string; fsSnapshot?: FsSnapshot } = {}): LedgerEvent {
     const snapshot = opts.snapshot ?? (opts.cwd ? captureGitSnapshot(opts.cwd) : undefined);
+    const fsSnapshot = opts.fsSnapshot ?? (opts.fsDir ? captureFsSnapshot(opts.fsDir) : undefined);
     return this.append(runId, "checkpoint", {
-      label, ...(snapshot ? { gitSnapshot: parseGitSnapshot(snapshot) } : {}),
+      label,
+      ...(snapshot ? { gitSnapshot: parseGitSnapshot(snapshot) } : {}),
+      ...(fsSnapshot ? { fsSnapshot: parseFsSnapshot(fsSnapshot) } : {}),
     });
+  }
+
+  /** Latest recorded fs snapshot at/before `atSeq`, if any. */
+  recordedFsSnapshot(runId: string, atSeq?: number): { seq: number; snapshot: FsSnapshot } | undefined {
+    let found: { seq: number; snapshot: FsSnapshot } | undefined;
+    for (const e of this.readEvents(runId)) {
+      if (atSeq !== undefined && e.seq > atSeq) break;
+      if (e.kind === "checkpoint" && e.data.fsSnapshot !== undefined) {
+        found = { seq: e.seq, snapshot: parseFsSnapshot(e.data.fsSnapshot) };
+      }
+    }
+    return found;
+  }
+
+  /** Compare the tree at `dir` with the latest recorded fs snapshot. */
+  fsSnapshotCheck(runId: string, dir: string, atSeq?: number): FsSnapshotCheck {
+    const recorded = this.recordedFsSnapshot(runId, atSeq);
+    if (!recorded) {
+      return { status: "no-recorded-snapshot", matches: false,
+        reasons: ["no fs snapshot checkpoint recorded at/before the fork point"] };
+    }
+    return compareFsSnapshot(recorded.snapshot,
+      captureFsSnapshot(dir, { exclude: recorded.snapshot.excluded }));
   }
 
   /** Latest recorded git snapshot at/before `atSeq`, if any. */

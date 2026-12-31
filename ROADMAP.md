@@ -53,7 +53,10 @@
 ## Later
 - [ ] Fork worktree materialisation: check out the recorded snapshot into a
       *separate* directory (never overwrite the live worktree)
-- [ ] Filesystem (non-git) snapshot checkpoints
+- [x] Filesystem (non-git) snapshot checkpoints: deterministic tree hash
+      (sorted walk, `.git`/`node_modules` excluded by default, symlinks
+      hashed by target and never followed, file/byte bounds fail closed);
+      `checkpoint --fs-dir`, `snapshot --fs`, `fsSnapshotCheck`
 
 ## Non-goals
 - Hosted SaaS observability (use Langfuse/LangSmith if you want that)

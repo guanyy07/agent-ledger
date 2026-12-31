@@ -79,7 +79,7 @@ Every call, decision, approval and result lands in the run ledger.
 ```
 agent-ledger init | demo | list | show <runId> | verify <runId>
 agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot]
-agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] | snapshot [DIR]
+agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR] | snapshot [DIR] [--fs]
 agent-ledger matrix <baseline> <label=runId...> [--md] [--fail-on fatal|warn|any]
 agent-ledger resume <runId>
 agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
@@ -122,7 +122,9 @@ and pin a checkpoint to the worktree it ran against:
 `agent-ledger checkpoint <runId> --git-dir .` records HEAD + a dirty-state
 hash (no contents, no paths); `fork --git-dir . --require-snapshot` then
 refuses to fork if the tree no longer matches. The worktree itself is
-never modified.
+never modified. Non-git trees work too: `checkpoint --fs-dir DIR` records
+a deterministic tree hash (`.git`/`node_modules` excluded by default,
+symlinks hashed by target and never followed, bounded and fail-closed).
 
 ## Design notes & honest boundaries
 
@@ -137,9 +139,9 @@ never modified.
   a tool and does not claim absolute LLM determinism. A live model can still
   fork — that's exactly what diff is for. Parallel tool calls pair by
   `callId` (FIFO fallback) and replay as an atomic, order-insensitive batch.
-- **Git snapshots are verify-only (lite).** A checkpoint can prove the
-  worktree still matches what the agent saw (HEAD + dirty hash); it never
-  restores or overwrites your files.
+- **Snapshots are verify-only (lite).** A checkpoint can prove the tree
+  still matches what the agent saw (git HEAD + dirty hash, or an fs tree
+  hash for non-git directories); it never restores or overwrites files.
 - **Secrets never land on disk.** Redaction happens before append, with
   stable `[REDACTED:<hash8>]` placeholders so different tokens still diff.
 - **Local-first means local.** The console binds `127.0.0.1`; nothing is
@@ -157,9 +159,9 @@ pending Trusted Publishing setup — ledger,
 MCP policy proxy (arg matchers / rate limits / dry-run), `wrapFetch` LLM
 recorder, fork/resume/diff/bisect, replay bundles, web console (SSE live
 tail, search, side-by-side diff), GitHub Action, CLI, multi-process append
-locking, archival/compaction, optional SQLite index, git snapshot
-checkpoints, replay matrix, deterministic parallel tool-call fan-out,
-42 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+locking, archival/compaction, optional SQLite index, git + filesystem
+snapshot checkpoints, replay matrix, deterministic parallel tool-call
+fan-out, 48 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

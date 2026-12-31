@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, openSync, readSync, readlinkSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync, readSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 import { canonical, sha256 } from "./hash.js";
 
@@ -160,4 +160,131 @@ export function compareGitSnapshot(recorded: GitSnapshot, current: GitSnapshot):
 /** Capture the current snapshot and compare it with a recorded one. */
 export function verifyGitSnapshot(recorded: unknown, cwd = process.cwd()): SnapshotCheck {
   return compareGitSnapshot(parseGitSnapshot(recorded), captureGitSnapshot(cwd));
+}
+
+/**
+ * Filesystem (non-git) snapshot checkpoints (ROADMAP Later, folded into
+ * the still-unreleased 0.4.0). Same contract as the git variant: record
+ * only a hash + counts (no contents, no paths), never modify the tree,
+ * fail closed on anything ambiguous. The walk is deterministic (sorted
+ * entries, relative POSIX paths in the hashed records) and bounded:
+ * too many files or too many bytes to hash is an error, not a partial
+ * snapshot. Symlinks are hashed by target and never followed, so a link
+ * cannot pull content from outside the tree into the checkpoint.
+ * Directories named in `exclude` (default `.git`, `node_modules`) are
+ * skipped at any depth — pass `exclude: []` to hash everything.
+ */
+
+export interface FsSnapshot {
+  kind: "fs";
+  /** sha256 over the sorted per-entry records; hash of "" when empty. */
+  treeHash: string;
+  /** Regular files hashed (symlinks counted separately). */
+  files: number;
+  symlinks: number;
+  /** Total bytes of regular-file content hashed. */
+  bytes: number;
+  /** Directory names skipped during the walk (sorted). */
+  excluded: string[];
+}
+
+export interface FsSnapshotCheck {
+  status: "match" | "mismatch" | "no-recorded-snapshot";
+  matches: boolean;
+  recorded?: FsSnapshot;
+  current?: FsSnapshot;
+  reasons: string[];
+}
+
+export interface FsSnapshotOptions {
+  /** Directory names to skip at any depth. Default [".git", "node_modules"]. */
+  exclude?: string[];
+  /** Fail closed above this many entries. Default 100_000. */
+  maxFiles?: number;
+  /** Fail closed above this many content bytes. Default 256 MiB. */
+  maxBytes?: number;
+}
+
+export function captureFsSnapshot(dir: string, opts: FsSnapshotOptions = {}): FsSnapshot {
+  const excluded = [...(opts.exclude ?? [".git", "node_modules"])].sort();
+  const excludeSet = new Set(excluded);
+  const maxFiles = opts.maxFiles ?? 100_000;
+  const budget = { left: opts.maxBytes ?? MAX_HASH_BYTES };
+  const rootStat = lstatSync(dir); // throws ENOENT etc. — fail closed
+  if (!rootStat.isDirectory()) throw new Error(`refusing to snapshot: ${dir} is not a directory (fail-closed)`);
+  const records: string[] = [];
+  let files = 0, symlinks = 0, bytes = 0;
+  const walk = (abs: string, rel: string): void => {
+    const entries = readdirSync(abs, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const childAbs = join(abs, entry.name);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        if (excludeSet.has(entry.name)) continue;
+        records.push(canonical({ path: childRel, type: "dir" }));
+        walk(childAbs, childRel);
+        continue;
+      }
+      if (files + symlinks >= maxFiles) {
+        throw new Error(`refusing to snapshot: more than ${maxFiles} entries (fail-closed, no partial snapshot)`);
+      }
+      const st = lstatSync(childAbs);
+      if (st.isSymbolicLink()) {
+        symlinks += 1;
+        records.push(canonical({ path: childRel, type: "symlink", targetHash: sha256(readlinkSync(childAbs)) }));
+      } else if (st.isFile()) {
+        files += 1;
+        bytes += st.size;
+        records.push(canonical({
+          path: childRel, type: "file",
+          mode: (st.mode & 0o777).toString(8), size: st.size,
+          contentHash: hashFile(childAbs, budget),
+        }));
+      } else {
+        // FIFOs/sockets/devices: record presence+mode, never open them.
+        records.push(canonical({ path: childRel, type: "other", mode: (st.mode & 0o777).toString(8) }));
+      }
+    }
+  };
+  walk(dir, "");
+  records.sort();
+  return { kind: "fs", treeHash: sha256(records.join("\n")), files, symlinks, bytes, excluded };
+}
+
+/** Validate an untrusted recorded fs snapshot (e.g. from event data). */
+export function parseFsSnapshot(value: unknown): FsSnapshot {
+  const v = value as Partial<FsSnapshot> | null;
+  const nonNegInt = (n: unknown): n is number =>
+    typeof n === "number" && Number.isInteger(n) && n >= 0;
+  if (!v || typeof v !== "object" || v.kind !== "fs" ||
+      typeof v.treeHash !== "string" || !/^[0-9a-f]{64}$/.test(v.treeHash) ||
+      !nonNegInt(v.files) || !nonNegInt(v.symlinks) || !nonNegInt(v.bytes) ||
+      !Array.isArray(v.excluded) || !v.excluded.every((x) => typeof x === "string")) {
+    throw new Error("invalid recorded fs snapshot (fail-closed)");
+  }
+  return {
+    kind: "fs", treeHash: v.treeHash, files: v.files,
+    symlinks: v.symlinks, bytes: v.bytes, excluded: [...v.excluded].sort(),
+  };
+}
+
+export function compareFsSnapshot(recorded: FsSnapshot, current: FsSnapshot): FsSnapshotCheck {
+  const matches = recorded.treeHash === current.treeHash &&
+    canonical(recorded.excluded) === canonical(current.excluded);
+  const reasons: string[] = [];
+  if (canonical(recorded.excluded) !== canonical(current.excluded)) {
+    reasons.push(`exclusion sets differ: recorded [${recorded.excluded.join(", ")}], current [${current.excluded.join(", ")}] — hashes are not comparable`);
+  } else if (!matches) {
+    reasons.push(`tree differs: recorded ${recorded.files} file(s)/${recorded.bytes} byte(s), current ${current.files} file(s)/${current.bytes} byte(s)`);
+  } else {
+    reasons.push("tree matches the recorded fs snapshot");
+  }
+  return { status: matches ? "match" : "mismatch", matches, recorded, current, reasons };
+}
+
+/** Capture the current tree (with the recorded exclusions) and compare. */
+export function verifyFsSnapshot(recorded: unknown, dir: string): FsSnapshotCheck {
+  const parsed = parseFsSnapshot(recorded);
+  return compareFsSnapshot(parsed, captureFsSnapshot(dir, { exclude: parsed.excluded }));
 }
