@@ -121,8 +121,10 @@ See [docs/architecture.md](docs/architecture.md),
 
 ## Status
 
-`0.1.0` — MVP skeleton with the full product shape: ledger, MCP policy
-proxy, fork/resume/diff, replay bundles, web console, CLI, tests, CI.
+`0.2.0` — ledger, MCP policy proxy (arg matchers / rate limits / dry-run),
+`wrapFetch` LLM recorder, fork/resume/diff/bisect, replay bundles, web
+console (SSE live tail, search, side-by-side diff), GitHub Action, CLI,
+23 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

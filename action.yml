@@ -1,0 +1,73 @@
+name: agent-ledger diff
+description: Diff a candidate agent run bundle against a committed baseline and comment on the PR. Never auto-closes, never guesses authorship.
+inputs:
+  baseline:
+    description: Path to baseline replay bundle JSON (committed in the repo)
+    required: true
+  candidate:
+    description: Path to candidate replay bundle JSON produced by this PR's agent run
+    required: true
+  fail-on:
+    description: fatal | warn | any | never
+    required: false
+    default: fatal
+  comment:
+    description: Post/update a sticky PR comment with the diff (true/false)
+    required: false
+    default: "true"
+outputs:
+  identical:
+    description: Whether trajectories were identical
+    value: ${{ steps.diff.outputs.identical }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - name: Build agent-ledger
+      shell: bash
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        npm ci --ignore-scripts
+        npm run build
+    - name: Diff bundles
+      id: diff
+      shell: bash
+      env:
+        BASELINE: ${{ inputs.baseline }}
+        CANDIDATE: ${{ inputs.candidate }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set +e
+        node "$GITHUB_ACTION_PATH/dist/src/cli.js" diff-bundle "$BASELINE" "$CANDIDATE" --md --fail-on "$FAIL_ON" > /tmp/agent-ledger-diff.md
+        code=$?
+        cat /tmp/agent-ledger-diff.md >> "$GITHUB_STEP_SUMMARY"
+        if [ "$FAIL_ON" = "never" ]; then code=0; fi
+        if grep -q "Trajectories identical" /tmp/agent-ledger-diff.md; then
+          echo "identical=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "identical=false" >> "$GITHUB_OUTPUT"
+        fi
+        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+    - name: Sticky PR comment
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- agent-ledger-diff -->';
+          let body = fs.readFileSync('/tmp/agent-ledger-diff.md', 'utf8').slice(0, 60000);
+          body = marker + '\n' + body;
+          const { owner, repo } = context.repo;
+          const issue_number = context.payload.pull_request.number;
+          const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+          const mine = comments.find(c => c.body && c.body.includes(marker) && c.user.type === 'Bot');
+          if (mine) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+    - name: Enforce gate
+      shell: bash
+      run: exit ${{ steps.diff.outputs.exit_code }}

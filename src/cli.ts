@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
+import { bisectRuns } from "./bisect.js";
 import { diffRuns, diffToMarkdown } from "./diff.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { McpProxy } from "./proxy.js";
@@ -24,6 +25,8 @@ Usage:
   agent-ledger fork <runId> [--at N] [--name X]
   agent-ledger resume <runId>            print the resume plan (JSON)
   agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
+  agent-ledger bisect <a> <b>            first drifting checkpoint (recorded runs)
+  agent-ledger diff-bundle <base.json> <cand.json> [--md] [--fail-on ...]
   agent-ledger export <runId> <file>     export a replay bundle
   agent-ledger import <file> [--as ID]   import a replay bundle
   agent-ledger approvals                 list approval queue
@@ -128,6 +131,28 @@ async function main(argv: string[]): Promise<number> {
       const [a, b] = args.filter((x) => !x.startsWith("--") && x !== flag(args, "--fail-on"));
       if (!a || !b) { console.error("usage: diff <a> <b> [--md] [--fail-on fatal|warn|any]"); return 2; }
       const diff = diffRuns(store.readEvents(a), store.readEvents(b));
+      console.log(args.includes("--md") ? diffToMarkdown(diff) : JSON.stringify(diff, null, 2));
+      const failOn = flag(args, "--fail-on") ?? "fatal";
+      if (failOn === "fatal" && diff.summary.fatal > 0) return 1;
+      if (failOn === "warn" && diff.summary.fatal + diff.summary.warn > 0) return 1;
+      if (failOn === "any" && !diff.identical) return 1;
+      return 0;
+    }
+
+    case "bisect": {
+      const [a, b] = args;
+      if (!a || !b) { console.error("usage: bisect <a> <b>"); return 2; }
+      const result = bisectRuns(store.readEvents(a), store.readEvents(b), loadPolicy(args));
+      console.log(JSON.stringify(result, null, 2));
+      return result.identical ? 0 : 1;
+    }
+
+    case "diff-bundle": {
+      const [a, b] = args.filter((x) => !x.startsWith("--") && x !== flag(args, "--fail-on") && x !== flag(args, "--policy"));
+      if (!a || !b) { console.error("usage: diff-bundle <base.json> <cand.json> [--md] [--fail-on fatal|warn|any]"); return 2; }
+      const base = JSON.parse(readFileSync(a, "utf8")) as ReplayBundle;
+      const cand = JSON.parse(readFileSync(b, "utf8")) as ReplayBundle;
+      const diff = diffRuns(base.events, cand.events, cand.policy ?? base.policy);
       console.log(args.includes("--md") ? diffToMarkdown(diff) : JSON.stringify(diff, null, 2));
       const failOn = flag(args, "--fail-on") ?? "fatal";
       if (failOn === "fatal" && diff.summary.fatal > 0) return 1;

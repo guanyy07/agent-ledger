@@ -31,7 +31,10 @@ button{font:inherit;cursor:pointer;padding:2px 10px}.badge{padding:0 6px;border:
 .muted{opacity:.65}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 </style></head><body>
 <h1>agent-ledger <span class="muted">local console</span></h1>
-<div class="row"><button onclick="load()">↻ refresh</button><span id="status" class="muted"></span></div>
+<div class="row"><button onclick="load()">↻ refresh</button>
+<input id="search" type="search" placeholder="search runs (name / id / label)" oninput="load()">
+<select id="status-filter" onchange="load()"><option value="">any status</option><option>running</option><option>finished</option><option>failed</option><option>forked</option></select>
+<span id="status" class="muted"></span></div>
 <h2>Approvals <span class="muted">(require_approval queue)</span></h2><div id="approvals">…</div>
 <h2>Runs</h2><div id="runs">…</div>
 <h2>Timeline <span id="tl-title" class="muted"></span></h2><div id="timeline" class="muted">select a run</div>
@@ -42,8 +45,10 @@ button{font:inherit;cursor:pointer;padding:2px 10px}.badge{padding:0 6px;border:
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function api(path,opts){const r=await fetch(path,opts);if(!r.ok)throw new Error(await r.text());return r.json()}
+let tailSource=null;
 async function load(){
-  const [runs,approvals]=await Promise.all([api("/api/runs"),api("/api/approvals")]);
+  const q=encodeURIComponent($("search").value||""),st=encodeURIComponent($("status-filter").value||"");
+  const [runs,approvals]=await Promise.all([api("/api/runs?q="+q+"&status="+st),api("/api/approvals")]);
   $("status").textContent=runs.length+" run(s), "+approvals.filter(a=>a.status==="pending").length+" pending approval(s)";
   $("approvals").innerHTML=approvals.length?("<table><tr><th>id</th><th>tool</th><th>args</th><th>status</th><th></th></tr>"+
     approvals.map(a=>"<tr><td>"+esc(a.id)+"</td><td>"+esc(a.tool)+"</td><td><code>"+esc(JSON.stringify(a.args))+"</code></td><td>"+esc(a.status)+"</td><td>"+
@@ -60,7 +65,12 @@ async function load(){
 async function decide(id,granted){await api("/api/approvals/"+id,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({granted})});load()}
 async function fork(id){const r=await api("/api/runs/"+id+"/fork",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});await load();show(r.runId)}
 async function show(id){
+  if(tailSource){tailSource.close();tailSource=null}
   const d=await api("/api/runs/"+id);
+  // Live tail: append new events as they land (SSE, capped server-side).
+  tailSource=new EventSource("/api/runs/"+encodeURIComponent(id)+"/stream?after="+(d.events.length?d.events[d.events.length-1].seq:-1));
+  tailSource.onmessage=ev=>{const e=JSON.parse(ev.data);const t=$("timeline").querySelector("table");
+    if(t){const tr=document.createElement("tr");tr.innerHTML="<td>"+e.seq+"</td><td>"+esc(e.kind)+"</td><td>"+esc(e.tool||"")+"</td><td><code>"+esc(JSON.stringify(e.data))+"</code></td><td class=muted>"+esc(e.hash.slice(0,8))+"</td>";t.appendChild(tr)}};
   $("tl-title").textContent="— "+d.meta.name+" ("+id+") · chain "+(d.verify.ok?"✓ verified":"✗ "+d.verify.reason);
   $("timeline").innerHTML="<table><tr><th>seq</th><th>kind</th><th>tool</th><th>data</th><th>hash</th></tr>"+
     d.events.map(e=>"<tr><td>"+e.seq+"</td><td>"+esc(e.kind)+"</td><td>"+esc(e.tool||"")+"</td><td><code>"+esc(JSON.stringify(e.data))+"</code></td><td class=muted>"+esc(e.hash.slice(0,8))+"</td></tr>").join("")+"</table>"+
@@ -70,8 +80,8 @@ async function runDiff(){
   const d=await api("/api/diff?a="+encodeURIComponent($("diff-a").value)+"&b="+encodeURIComponent($("diff-b").value));
   $("diff").innerHTML="<p>"+(d.identical?'<span class=ok>identical</span>':"first fork: <b>"+esc(d.firstFork.kind)+"</b> "+esc(d.firstFork.detail))+
     " · signal score "+d.signals.score+" · fatal "+d.summary.fatal+" · warn "+d.summary.warn+"</p>"+
-    "<table><tr><th>kind</th><th>severity</th><th>tool</th><th>detail</th></tr>"+
-    d.entries.map(e=>'<tr><td>'+esc(e.kind)+'</td><td class="'+esc(e.severity)+'">'+esc(e.severity)+"</td><td>"+esc(e.tool||"")+"</td><td>"+esc(e.detail)+"</td></tr>").join("")+"</table>";
+    "<table><tr><th>baseline</th><th>kind / severity</th><th>candidate</th><th>detail</th></tr>"+
+    d.entries.map(e=>"<tr><td>"+(e.baselineSeq??"—")+" "+esc(e.tool||"")+'</td><td class="'+esc(e.severity)+'">'+esc(e.kind)+" / "+esc(e.severity)+"</td><td>"+(e.candidateSeq??"—")+" "+esc(e.tool||"")+"</td><td>"+esc(e.detail)+"</td></tr>").join("")+"</table>";
 }
 load().catch(e=>{$("status").textContent="error: "+e.message});
 </script></body></html>`;
@@ -95,7 +105,42 @@ export function createConsoleServer(store: LedgerStore): Server {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(consoleHtml());
         } else if (req.method === "GET" && url.pathname === "/api/runs") {
-          json(200, store.listRuns());
+          const q = (url.searchParams.get("q") ?? "").toLowerCase().slice(0, 200);
+          const status = url.searchParams.get("status") ?? "";
+          json(200, store.listRuns().filter((r) =>
+            (!status || r.status === status) &&
+            (!q || r.name.toLowerCase().includes(q) || r.runId.toLowerCase().includes(q) ||
+              Object.entries(r.labels).some(([k, v]) => `${k}=${v}`.toLowerCase().includes(q)))));
+        } else if (req.method === "GET" && /^\/api\/runs\/[^/]+\/stream$/.test(url.pathname)) {
+          // SSE live tail. Bounded: max 1000 events per connection, slow
+          // clients are dropped when the socket buffer grows, heartbeat
+          // comments keep proxies honest, Last-Event-ID resumes.
+          const id = decodeURIComponent(url.pathname.split("/")[3]);
+          store.readMeta(id); // 400 on unknown run before upgrading
+          let after = Number(url.searchParams.get("after") ?? req.headers["last-event-id"] ?? -1);
+          if (!Number.isFinite(after)) after = -1;
+          res.writeHead(200, {
+            "content-type": "text/event-stream", "cache-control": "no-cache",
+            connection: "keep-alive", "x-content-type-options": "nosniff",
+          });
+          let sent = 0;
+          let closed = false;
+          const tick = () => {
+            if (closed) return;
+            try {
+              for (const e of store.readEvents(id)) {
+                if (e.seq <= after) continue;
+                if (sent >= 1000 || res.writableLength > 1_000_000) { cleanup(); res.end(); return; }
+                res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
+                after = e.seq; sent += 1;
+              }
+            } catch { cleanup(); res.end(); }
+          };
+          const timer = setInterval(tick, 500);
+          const heartbeat = setInterval(() => { if (!closed) res.write(": ping\n\n"); }, 15_000);
+          const cleanup = () => { closed = true; clearInterval(timer); clearInterval(heartbeat); };
+          req.on("close", cleanup);
+          tick();
         } else if (req.method === "GET" && url.pathname.startsWith("/api/runs/")) {
           const id = decodeURIComponent(url.pathname.slice("/api/runs/".length));
           const events = store.readEvents(id);

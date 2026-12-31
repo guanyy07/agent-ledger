@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 — 2026-12-31
+Make it pleasant to live in (ROADMAP 0.2, all boxes):
+- `wrapFetch` recorder for OpenAI-compatible / Anthropic endpoints; SSE
+  pull passthrough preserves chunk boundaries, caller abort stops upstream.
+- Policy: per-argument JSON-path matchers (`$.path` equals/contains/pattern/
+  exists, prototype-safe), per-rule + policy-wide rate limits via stateful
+  `PolicyEngine`, dry-run mode recording `wouldDecision` without blocking.
+- Console: SSE live tail (bounded, Last-Event-ID resume), run search/status
+  filter, side-by-side diff.
+- `agent-ledger bisect` over recorded runs; `diff-bundle` CLI.
+- GitHub Action (`action.yml`): baseline vs candidate bundle diff, sticky
+  PR comment + step summary, fail-on gate.
+- `Recorder` adapter (`wrapTool`/`wrapLlm`) + observer-only interceptors.
+- docs/PROCESS.md: full project process. Tests 15 → 23.
+
 ## 0.1.0 — 2026-12-31
 Initial release: local-first agent execution & replay platform.
 - Hash-chained JSONL event ledger with pre-disk secret redaction, chain

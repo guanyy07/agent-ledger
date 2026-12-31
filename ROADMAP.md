@@ -9,16 +9,22 @@
 - [x] Local web console (runs / timeline / approvals / diff / fork)
 - [x] CLI, tests, CI, docs
 
-## 0.2 — Make it pleasant to live in
-- [ ] `wrapFetch` recorder for OpenAI-compatible / Anthropic endpoints
-      (LLM turns into the same ledger, streaming chunk boundaries preserved)
-- [ ] Console: live tail (SSE), run search/filter, side-by-side diff view
-- [ ] Policy: per-argument JSON-path matchers, rate limits, dry-run mode
-      (log what *would* be denied without blocking)
-- [ ] `agent-ledger bisect` — binary-search the first drifting checkpoint
-      between two runs
-- [ ] GitHub Action: diff a candidate run against a committed baseline
-      bundle and comment on the PR
+## 0.2 — Make it pleasant to live in (this release)
+- [x] `wrapFetch` recorder for OpenAI-compatible / Anthropic endpoints
+      (LLM turns into the same ledger, streaming chunk boundaries preserved,
+      pull passthrough so caller abort stops upstream)
+- [x] Console: live tail (SSE, bounded + Last-Event-ID resume), run
+      search/filter, side-by-side diff view
+- [x] Policy: per-argument JSON-path matchers, rate limits (per-process,
+      documented), dry-run mode (log what *would* be denied without blocking)
+- [x] `agent-ledger bisect` — binary-search the first drifting checkpoint
+      between two *recorded* runs (offline, never re-runs the agent)
+- [x] GitHub Action: diff a candidate run against a committed baseline
+      bundle and comment on the PR (sticky comment, step summary)
+- [x] Plugin/adapter surface: `Recorder.wrapTool/wrapLlm`, observer-only
+      interceptors that cannot veto or transform events
+- [x] Project process documented in docs/PROCESS.md (requirements →
+      architecture → milestones → tests → release → community)
 
 ## 0.3 — Scale the store
 - [ ] Optional SQLite index (`node:sqlite`) over the JSONL log for fast

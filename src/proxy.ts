@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { evaluatePolicy } from "./policy.js";
+import { PolicyEngine } from "./policy.js";
 import type { LedgerStore } from "./store.js";
 import type { Policy } from "./types.js";
 
@@ -51,10 +51,12 @@ export class McpProxy {
   private bufferIn = "";
   private bufferOut = "";
   private opts: ProxyOptions;
-  readonly stats = { allowed: 0, denied: 0, approved: 0, approvalDenied: 0, passthrough: 0 };
+  private engine: PolicyEngine;
+  readonly stats = { allowed: 0, denied: 0, approved: 0, approvalDenied: 0, passthrough: 0, dryRunWouldBlock: 0 };
 
   constructor(opts: ProxyOptions) {
     this.opts = opts;
+    this.engine = new PolicyEngine(opts.policy);
     this.child = spawn(opts.command, opts.args ?? [], { stdio: ["pipe", "pipe", "pipe"] });
     this.child.stderr.on("data", (d: Buffer) => (opts.onStderr ?? ((s: string) => process.stderr.write(s)))(d.toString()));
     this.child.stdout.on("data", (d: Buffer) => this.onServerData(d.toString()));
@@ -110,9 +112,14 @@ export class McpProxy {
     const params = (msg.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
     const tool = params.name ?? "unknown";
     const args = params.arguments ?? {};
-    const verdict = evaluatePolicy(policy, tool, args);
+    const verdict = this.engine.evaluate(tool, args);
+    if (verdict.dryRun && verdict.wouldDecision !== "allow") this.stats.dryRunWouldBlock += 1;
     store.append(runId, "tool.call", { args, isWrite: verdict.isWrite }, tool);
-    store.append(runId, "policy.decision", { decision: verdict.decision, ruleIndex: verdict.ruleIndex, reason: verdict.reason }, tool);
+    store.append(runId, "policy.decision", {
+      decision: verdict.decision, ruleIndex: verdict.ruleIndex, reason: verdict.reason,
+      ...(verdict.wouldDecision ? { wouldDecision: verdict.wouldDecision, dryRun: true } : {}),
+      ...(verdict.rateLimited ? { rateLimited: true } : {}),
+    }, tool);
 
     let allowed = verdict.decision === "allow";
     if (verdict.decision === "require_approval") {

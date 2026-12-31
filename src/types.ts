@@ -61,6 +61,25 @@ export interface RunMeta {
 
 export type PolicyDecisionKind = "allow" | "deny" | "require_approval";
 
+/** Per-argument matcher: JSON-path-ish (`$.path`, `$.a.b[0]`) into tool args. */
+export interface ArgMatcher {
+  path: string;
+  /** Exact deep-equal against the value at path. */
+  equals?: unknown;
+  /** String value at path contains this substring. */
+  contains?: string;
+  /** String value at path matches this regex. */
+  pattern?: string;
+  /** Only match when the path exists (true) or is absent (false). */
+  exists?: boolean;
+}
+
+export interface RateLimit {
+  /** Max allowed calls matching this rule (or policy-wide) per window. */
+  max: number;
+  windowMs: number;
+}
+
 export interface PolicyRule {
   /** Glob over tool names: `*`, `read_*`, `fs.write_file`, … */
   tool: string;
@@ -69,6 +88,10 @@ export interface PolicyRule {
   argContains?: string;
   /** Optional: only match when args (canonical JSON) matches this regex. */
   argPattern?: string;
+  /** Optional: all per-argument matchers must hold. */
+  argMatchers?: ArgMatcher[];
+  /** Optional: calls beyond this rate are denied (stateful PolicyEngine). */
+  rateLimit?: RateLimit;
   reason?: string;
 }
 
@@ -81,6 +104,13 @@ export interface Policy {
    * built-in write hints (write/delete/send/…) count as writes.
    */
   writeTools?: string[];
+  /**
+   * Dry-run: evaluate and record what *would* happen, but never block.
+   * Verdict.decision becomes "allow"; wouldDecision keeps the real verdict.
+   */
+  dryRun?: boolean;
+  /** Policy-wide rate limit across all allowed calls. */
+  rateLimit?: RateLimit;
 }
 
 export interface PolicyVerdict {
@@ -89,6 +119,11 @@ export interface PolicyVerdict {
   ruleIndex: number;
   reason: string;
   isWrite: boolean;
+  /** In dry-run mode: the decision that would have been enforced. */
+  wouldDecision?: PolicyDecisionKind;
+  dryRun?: boolean;
+  /** True when denied by a rate limit rather than a rule. */
+  rateLimited?: boolean;
 }
 
 export interface ApprovalRequest {
