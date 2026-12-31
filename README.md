@@ -88,6 +88,7 @@ agent-ledger archive <runId> [--remove] | archives | restore <runId> [--as ID]
 agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
 agent-ledger approvals | approve <id> | deny <id>
 agent-ledger policy check <tool> [argsJson] [--policy file]
+agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json] [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
 agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
 agent-ledger serve [--port 4317]
 ```
@@ -115,6 +116,15 @@ replay.callFanOut([                                     // parallel batch, atomi
   { tool: "read_file", args: { path: "b" }, callId: "c2" },  // consumes nothing
 ]);
 ```
+
+**Before you ship a policy change, simulate it against your own history.**
+`agent-ledger policy simulate --policy candidate.json --md` replays every
+recorded `tool.call` through the candidate policy — the same engine the
+live proxy runs, rate limits replayed on event timestamps — and reports
+decision flips vs what actually happened: newly blocked writes, newly
+allowed writes (loosened writes first), and the approval-burden delta.
+Tampered runs are refused and redacted-arg calls come back
+`inconclusive` instead of guessed. `--fail-on loosened` makes it a CI gate.
 
 Compare N model/prompt variants against one baseline in a single ranked
 table (`agent-ledger matrix <baseline> gpt-x=<runId> claude-y=<runId> --md`),

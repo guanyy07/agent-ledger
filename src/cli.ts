@@ -6,6 +6,7 @@ import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { McpProxy } from "./proxy.js";
 import { replayMatrix, matrixToMarkdown } from "./matrix.js";
 import { resumePlan } from "./replay.js";
+import { simulatePolicy, simulationToMarkdown } from "./simulate.js";
 import { captureFsSnapshot, captureGitSnapshot } from "./snapshot.js";
 import { serveConsole } from "./server.js";
 import { LedgerIndex } from "./sqlite-index.js";
@@ -45,6 +46,9 @@ Usage:
   agent-ledger approvals                 list approval queue
   agent-ledger approve <id> | deny <id>
   agent-ledger policy check <tool> [argsJson] [--policy file]
+  agent-ledger policy simulate [--policy candidate.json] [--baseline-policy old.json]
+                     [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]
+                     what-if: candidate policy over recorded history (default: all runs)
   agent-ledger proxy [--policy file] [--name X] -- <mcp server command...>
   agent-ledger serve [--port 4317]       local web console (127.0.0.1)
 
@@ -318,7 +322,33 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "policy": {
-      if (args[0] !== "check" || !args[1]) { console.error("usage: policy check <tool> [argsJson] [--policy file]"); return 2; }
+      if (args[0] === "simulate") {
+        const failOn = flag(args, "--fail-on");
+        if (failOn !== undefined && !["loosened", "any-flip", "inconclusive"].includes(failOn)) {
+          console.error("usage: --fail-on loosened|any-flip|inconclusive"); return 2;
+        }
+        const flagValues = new Set([flag(args, "--policy"), flag(args, "--baseline-policy"), failOn]);
+        const runIds = args.slice(1).filter((x) => !x.startsWith("--") && !flagValues.has(x));
+        const ids = runIds.length ? runIds : store.listRuns().map((r) => r.runId);
+        if (!ids.length) { console.error("policy simulate: no runs in store"); return 2; }
+        // Fail closed: never simulate over a tampered chain and call it evidence.
+        for (const id of ids) {
+          const v = store.verify(id);
+          if (!v.ok) { console.error(`policy simulate: run ${id} failed verification (${v.reason ?? "hash chain broken"}); refusing`); return 1; }
+        }
+        const baselineFile = flag(args, "--baseline-policy");
+        const report = simulatePolicy(
+          ids.map((runId) => ({ runId, events: store.readEvents(runId) })),
+          loadPolicy(args),
+          baselineFile ? { baselinePolicy: parsePolicy(readFileSync(baselineFile, "utf8")) } : {},
+        );
+        console.log(args.includes("--md") ? simulationToMarkdown(report) : JSON.stringify(report, null, 2));
+        if (failOn === "loosened" && report.summary.loosened > 0) return 1;
+        if (failOn === "any-flip" && report.summary.flips > 0) return 1;
+        if (failOn === "inconclusive" && report.summary.inconclusive > 0) return 1;
+        return 0;
+      }
+      if (args[0] !== "check" || !args[1]) { console.error("usage: policy check <tool> [argsJson] [--policy file] | policy simulate [--policy candidate.json] [runId...] [--md]"); return 2; }
       const toolArgs = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) as Record<string, unknown> : {};
       console.log(JSON.stringify(evaluatePolicy(loadPolicy(args), args[1], toolArgs), null, 2));
       return 0;

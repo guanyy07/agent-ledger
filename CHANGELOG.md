@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+- Policy Impact Simulator (0.5 direction): `simulatePolicy` /
+  `simulationToMarkdown` + `policy simulate [--baseline-policy old.json]
+  [runId...] [--md] [--fail-on loosened|any-flip|inconclusive]`. Replays a
+  candidate policy over recorded `tool.call` history through the same
+  `PolicyEngine` as the live proxy (rate limits on event timestamps,
+  isolated per run) and reports decision flips vs recorded decisions,
+  newly blocked/allowed writes, and approval-burden delta. Fail-closed:
+  tampered chains refused, unknown policy fields throw, redacted-arg
+  calls inconclusive when an argument-dependent rule could match,
+  non-monotonic timestamps never simulated against a made-up clock.
+
 ## [0.4.0] - Unreleased (0.3 + 0.4 — all ROADMAP boxes done; first npm publish pending Trusted Publishing setup)
 - Fork worktree materialisation: `materializeGitSnapshot` /
   `store.materializeSnapshot` + `fork --materialize DIR` check the

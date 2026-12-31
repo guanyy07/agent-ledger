@@ -41,3 +41,28 @@ the call. Decide it in the web console (`agent-ledger serve`) or with
 `agent-ledger approve <id>` / `deny <id>`. If nobody decides within the
 timeout (default 120s in the proxy), the call is **denied** — approvals fail
 closed, always.
+
+## Simulate before you ship a policy change
+
+`policy check` answers for one call. `policy simulate` answers for your
+whole history: it replays every recorded `tool.call` through a candidate
+policy — the same `PolicyEngine` the live proxy runs, rate limits replayed
+on the events' own timestamps — and diffs the verdicts against the
+decisions that were actually recorded (or a `--baseline-policy`).
+
+```bash
+agent-ledger policy simulate --policy candidate.json --md
+agent-ledger policy simulate --policy candidate.json --baseline-policy current.json <runId...>
+agent-ledger policy simulate --policy candidate.json --fail-on loosened   # CI gate
+```
+
+The report leads with what a policy change really costs: decision flips
+(tightened vs loosened, loosened writes first), newly blocked / newly
+allowed writes, and the approval-burden delta. It fails closed rather
+than guessing: tampered runs are refused, unknown policy fields (typos)
+throw, calls whose args were redacted before disk are `inconclusive` when
+an argument-dependent rule could match them, and rate-limit windows are
+never replayed against a made-up clock. `require_approval` is never
+assumed granted. Nothing is executed — it is a pure what-if over the
+ledger. Library: `simulatePolicy(runs, candidate, { baselinePolicy })`
+from `agent-ledger/simulate`.

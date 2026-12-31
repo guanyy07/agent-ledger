@@ -50,6 +50,25 @@
       (callId pairing, FIFO fallback, atomic order-insensitive
       `callFanOut`, orphan results reported and never served)
 
+## 0.5 — Trust & what-if (next milestone)
+- [x] Policy Impact Simulator: replay a candidate policy over recorded
+      history through the live `PolicyEngine` (rate limits on event
+      timestamps), diff vs recorded decisions or a baseline policy —
+      flips, newly blocked/allowed writes, approval-burden delta.
+      Fail-closed: tampered runs refused, unknown policy fields throw,
+      redacted-arg calls inconclusive when an arg rule could match.
+      (`simulatePolicy` + `policy simulate`, `--md`, `--fail-on`)
+- [ ] Signed attestation & trust: Ed25519 (Node built-in, zero deps)
+      sign/verify over run head + policy hash, trust store + revocation,
+      offline verification of bundles. No key custody/KMS.
+- [ ] Run oracle & auto-bisect: structured invariants
+      (good | bad | indeterminate — never silently good) driving
+      replay/matrix/bisect judgement automatically.
+- [ ] Structured query & saved views over the SQLite index, feeding
+      simulator traffic selection and console investigation.
+- [ ] Redaction profiles: versioned, fingerprinted redaction rules so
+      simulator/attestation know exactly what was hidden.
+
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /
       `materializeGitSnapshot` check the recorded commit out into a

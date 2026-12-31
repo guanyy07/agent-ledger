@@ -5,6 +5,8 @@ export { captureGitSnapshot, compareGitSnapshot, verifyGitSnapshot, parseGitSnap
 export type { GitSnapshot, SnapshotCheck, MaterializeResult, FsSnapshot, FsSnapshotCheck, FsSnapshotOptions } from "./snapshot.js";
 export { LedgerIndex, sqliteAvailable } from "./sqlite-index.js";
 export type { IndexStats, RunQuery, EventQuery, IndexedEvent } from "./sqlite-index.js";
+export { simulatePolicy, simulationToMarkdown, assertSimulatablePolicy } from "./simulate.js";
+export type { SimulateRunInput, SimulateOptions, SimulatedCall, SimulationReport, SimulationSummary, FlipKind } from "./simulate.js";
 export { evaluatePolicy, parsePolicy, globMatch, isWriteTool, DEFAULT_POLICY, PolicyEngine, resolveArgPath, matchArg } from "./policy.js";
 export { wrapFetch, detectProvider, splitSseChunks } from "./fetch.js";
 export type { WrapFetchOptions } from "./fetch.js";

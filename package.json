@@ -68,6 +68,10 @@
     "./snapshot": {
       "import": "./dist/src/snapshot.js",
       "types": "./dist/src/snapshot.d.ts"
+    },
+    "./simulate": {
+      "import": "./dist/src/simulate.js",
+      "types": "./dist/src/simulate.d.ts"
     }
   },
   "files": [
