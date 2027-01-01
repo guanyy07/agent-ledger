@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { diffRuns } from "./diff.js";
 import { doctor } from "./doctor.js";
@@ -28,13 +29,36 @@ import type { LedgerStore } from "./store.js";
  *   POST /api/runs/:id/fork       {atSeq?: number, name?: string}
  */
 
-export function consoleHtml(): string {
+/**
+ * Per-response CSP nonce. Only a strict base64url-ish charset is
+ * accepted, so a caller-supplied nonce can never break out of the
+ * attribute / header it is interpolated into (no quote, angle bracket
+ * or whitespace can reach the page). Anything else throws.
+ */
+const NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+function checkNonce(nonce: string): string {
+  if (!NONCE_RE.test(nonce)) throw new TypeError("invalid CSP nonce");
+  return nonce;
+}
+export function newConsoleNonce(): string {
+  return randomBytes(18).toString("base64url");
+}
+/** CSP for the console page: nonce-only script/style, no unsafe-inline. */
+export function consoleCsp(nonce: string): string {
+  const n = checkNonce(nonce);
+  return `default-src 'self'; script-src 'nonce-${n}'; style-src 'nonce-${n}'; ` +
+    "img-src data:; connect-src 'self'; base-uri 'none'; " +
+    "frame-ancestors 'none'; form-action 'none'";
+}
+
+export function consoleHtml(nonce: string = newConsoleNonce()): string {
+  const n = checkNonce(nonce);
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>agent-ledger console</title>
 <meta name="description" content="Local-first agent execution and replay console">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23fb923c'/><text x='50' y='70' font-size='58' text-anchor='middle' font-family='monospace' font-weight='bold' fill='%23080b14'>a</text></svg>">
-<style>
+<style nonce="${n}">
 :root{color-scheme:dark;--bg:#080b14;--panel:#0d1220;--panel2:#111827;--text:#f1f5f9;--muted:#94a3b8;--line:#1e293b;--accent:#fb923c;--accent2:#f43f5e;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--info:#7dd3fc}
 html[data-theme=light]{color-scheme:light;--bg:#f6f7fb;--panel:#ffffff;--panel2:#f1f5f9;--text:#0f172a;--muted:#64748b;--line:#e2e8f0}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 480px at 88% -10%,rgba(251,146,60,.20),transparent),radial-gradient(700px 420px at -10% 0%,rgba(244,63,94,.14),transparent),var(--bg);color:var(--text);font:15px/1.6 ui-sans-system,system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -69,6 +93,7 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 .fatal{color:var(--bad);font-weight:700}.warn{color:var(--warn)}.ok{color:var(--ok)}.muted{color:var(--muted)}
 .empty{border:1px dashed var(--line);border-radius:12px;padding:22px;text-align:center;color:var(--muted)}
 .pill{display:inline-block;padding:2px 10px;border-radius:999px;background:rgba(148,163,184,.12);margin-right:6px;font-size:13px}
+.gap-b{margin-bottom:14px}.gap-t{margin-top:14px}footer.foot{margin-top:28px;font-size:13px}a.accent{color:var(--accent)}
 .live{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:13px}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(74,222,128,.6);animation:pulse 2s infinite}
 @keyframes pulse{70%{box-shadow:0 0 0 8px rgba(74,222,128,0)}100%{box-shadow:0 0 0 0 rgba(74,222,128,0)}}
@@ -104,7 +129,7 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 
 <div class="card">
   <h2>Runs</h2><p class="sub">hash-chained, append-only, secrets redacted before disk</p>
-  <div class="row" style="margin-bottom:14px">
+  <div class="row gap-b">
     <input id="search" type="search" placeholder="search runs (name / id / label)">
     <select id="status-filter"><option value="">any status</option><option>running</option><option>finished</option><option>failed</option><option>forked</option></select>
   </div>
@@ -114,7 +139,7 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 <div class="card">
   <h2>Saved views</h2><p class="sub">named structured queries over the SQLite index — read-only here; create with <code>agent-ledger views save</code></p>
   <div id="views">…</div>
-  <div id="view-result" style="margin-top:14px"></div>
+  <div id="view-result" class="gap-t"></div>
 </div>
 
 <div class="card">
@@ -127,16 +152,16 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
   <h2>Trajectory diff</h2><p class="sub">first fork point, downstream cascade folded away</p>
   <div class="row"><select id="diff-a"></select><span class="muted">→</span><select id="diff-b"></select>
   <button class="primary" data-action="diff">diff</button></div>
-  <div id="diff" style="margin-top:14px"></div>
+  <div id="diff" class="gap-t"></div>
 </div>
 
-<footer class="muted" style="margin-top:28px;font-size:13px">
+<footer class="muted foot">
   agent-ledger · local-first agent execution &amp; replay ·
-  <a href="https://github.com/guanyy07/agent-ledger" style="color:var(--accent)">GitHub</a> ·
-  <a href="https://guanyy07.github.io/agent-ledger/" style="color:var(--accent)">website</a>
+  <a href="https://github.com/guanyy07/agent-ledger" class="accent">GitHub</a> ·
+  <a href="https://guanyy07.github.io/agent-ledger/" class="accent">website</a>
 </footer>
 </div>
-<script>
+<script nonce="${n}">
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,opts){const r=await fetch(path,opts);if(!r.ok)throw new Error(await r.text());return r.json()}
@@ -279,10 +304,14 @@ export function createConsoleServer(store: LedgerStore): Server {
     void (async () => {
       try {
         if (req.method === "GET" && url.pathname === "/") {
+          // Fresh nonce per response; no-store so a cached page can
+          // never replay a stale nonce against a new header (or vice versa).
+          const nonce = newConsoleNonce();
           res.writeHead(200, { "content-type": "text/html; charset=utf-8",
             "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
-            "content-security-policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'" });
-          res.end(consoleHtml());
+            "cache-control": "no-store",
+            "content-security-policy": consoleCsp(nonce) });
+          res.end(consoleHtml(nonce));
         } else if (req.method === "GET" && url.pathname === "/api/health") {
           const runs = store.listRuns();
           json(200, { ok: true, runs: runs.length,

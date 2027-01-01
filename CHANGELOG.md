@@ -1,6 +1,23 @@
 # Changelog
 
 ## [Unreleased]
+- Console CSP tightening (security): the console page no longer ships
+  `'unsafe-inline'` for scripts or styles. `GET /` mints a fresh
+  per-response nonce (`node:crypto` `randomBytes`, base64url) and
+  serves `script-src 'nonce-…'; style-src 'nonce-…'` (plus
+  `base-uri 'none'; frame-ancestors 'none'; form-action 'none'`)
+  with `Cache-Control: no-store`, so a cached page can never replay a
+  stale nonce. The page's single inline `<script>`/`<style>` pair
+  carries that nonce; the five former inline `style="…"` attributes
+  moved into CSS classes, so no `style-src-attr` exception is needed
+  either. `consoleHtml(nonce?)` / `consoleCsp(nonce)` validate the
+  nonce against a strict charset and throw on anything else, so a
+  forged nonce cannot break out of the tag or header. New tests
+  assert the served header has no `unsafe-inline`, header and tag
+  nonces match and rotate per response, and forged nonces throw;
+  the crafted-identifier XSS regressions are unchanged (script
+  extraction updated for the nonce attribute only). Header/body
+  assertions only — not rendered in a real browser. Tests 140 → 144.
 - Console inline-handler hardening (security): the local web console
   (`src/server.ts`) no longer emits any inline event handlers. Ledger-
   controllable identifiers — saved-view names, approval ids, runIds —

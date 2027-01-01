@@ -151,7 +151,7 @@ test("console UI: stats/doctor panel present, data escaped, load failure shown",
     // The emitted inline script must parse as JS — a template-literal
     // escaping slip (\\' vs \') once shipped a console whose whole
     // script was a SyntaxError in the browser.
-    const script = html.split("<script>")[1].split("</script>")[0];
+    const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1];
     assert.doesNotThrow(() => new Function(script));
   });
 });

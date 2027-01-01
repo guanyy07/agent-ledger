@@ -36,7 +36,7 @@ test("console UI: no inline handlers, delegation wiring present, script parses",
     assert.match(html, new RegExp(`data-action="${action}" data-id="`));
   }
   // The emitted inline script must parse as JS (SyntaxError regression).
-  const script = html.split("<script>")[1].split("</script>")[0];
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1];
   assert.doesNotThrow(() => new Function(script));
 });
 
@@ -125,7 +125,7 @@ test("console UI: crafted identifiers render escaped and delegate encoded", asyn
     close() {}
   }
 
-  const script = consoleHtml().split("<script>")[1].split("</script>")[0];
+  const script = consoleHtml().match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1];
   vm.runInNewContext(script, {
     document: documentStub,
     fetch: fetchStub,

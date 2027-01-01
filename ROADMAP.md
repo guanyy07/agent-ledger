@@ -219,6 +219,14 @@
       contexts a crafted identifier could break out of (stored XSS).
       `esc()` also escapes single quotes (safe in either attribute
       quoting); decide/fork/show URL-encode identifiers
+- [x] Console CSP tightening: `GET /` serves a nonce-only CSP
+      (`script-src`/`style-src` `'nonce-…'`, fresh per response,
+      `Cache-Control: no-store`, plus `base-uri`/`frame-ancestors`/
+      `form-action 'none'`) — no `'unsafe-inline'` for script or
+      style; former inline `style="…"` attributes moved to CSS
+      classes; `consoleHtml(nonce?)`/`consoleCsp(nonce)` reject
+      non-charset nonces so a forged nonce cannot break out of the
+      tag/header. Header/body tested, not browser-rendered
 
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /

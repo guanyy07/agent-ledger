@@ -588,6 +588,9 @@ that is doctor's job.
   are HTML-escaped before rendering and the console uses no inline
   event handlers (identifiers travel in escaped `data-id` attributes),
   so a crafted run/view/approval id cannot inject script into the page.
+  The page is served with a nonce-only CSP (`script-src`/`style-src`
+  `'nonce-…'`, fresh per response, `Cache-Control: no-store`) — no
+  `'unsafe-inline'` anywhere.
 
 See [docs/architecture.md](docs/architecture.md),
 [docs/policy.md](docs/policy.md),
