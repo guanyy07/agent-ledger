@@ -84,7 +84,8 @@ agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR] | sna
 agent-ledger matrix <baseline> <label=runId...> [--md] [--fail-on fatal|warn|any]
 agent-ledger resume <runId>
 agent-ledger diff <a> <b> [--json] [--md] [--text] [--policy file] [--fail-on fatal|warn|any|never]   # run comparison (read-only)
-agent-ledger export <runId> <file> | import <file> [--as ID]
+agent-ledger export <runId> <file> [--format bundle|otlp] [--force]   # bundle (default) or OTLP/JSON trace; never overwrites without --force
+agent-ledger import <file> [--as ID]
 agent-ledger archive <runId> [--remove] | archives | restore <runId> [--as ID]
 agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
 agent-ledger query --spec query.json | --view NAME   # structured query (JSON)
@@ -565,6 +566,30 @@ never a half-report. Library: `compareRuns(root, a, b, {policy})` /
 `agent-ledger/diff` subpath). Comparison does not verify hash chains —
 that is doctor's job.
 
+## OTLP trace export
+
+**`agent-ledger export <runId> run.otlp.json --format otlp`** writes the
+run as an OpenTelemetry trace in OTLP/JSON encoding (`resourceSpans`
+shape, hand-written, zero dependencies) for an OTel Collector, Jaeger
+or Tempo. The run is the root span; paired tool calls, LLM turns and
+approvals become child spans with their recorded timestamps, while
+policy decisions, checkpoints and unpaired events are instant spans
+marked `agent_ledger.instant=true` — a dangling call never gets an
+invented duration. Errors, policy denials and denied approvals map to
+`ERROR` status with the recorded message; a still-running run stays
+`UNSET`. Trace/span IDs are deterministic (sha256 over runId + seq),
+so re-exporting a run yields the same trace identity. Attributes are a
+metadata whitelist (tool/model names, seq, decision, status codes,
+error messages) — tool args, prompts and results are never exported,
+and whitelisted strings pass the redactor again at export time. The
+hash chain is verified first: a tampered run is refused (exit 1,
+nothing written), and neither export format overwrites an existing
+file without `--force`. Library: `exportOtlpTrace(store, runId)` /
+`runToOtlpTrace(meta, events)` (`agent-ledger/otlp` subpath). See
+[docs/otlp.md](docs/otlp.md). Structural compatibility with the
+documented OTLP/JSON shape is test-asserted; not yet verified against
+a live Collector/Jaeger/Tempo.
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -594,7 +619,8 @@ that is doctor's job.
 
 See [docs/architecture.md](docs/architecture.md),
 [docs/policy.md](docs/policy.md),
-[docs/replay-bundle.md](docs/replay-bundle.md) and
+[docs/replay-bundle.md](docs/replay-bundle.md),
+[docs/otlp.md](docs/otlp.md) and
 [ROADMAP.md](ROADMAP.md).
 
 ## Status
@@ -616,7 +642,9 @@ what was hidden), whole-store doctor (read-only integrity check), aggregate stat
 (read-only, coverage-labelled), run comparison (read-only diff with run
 summaries, fork relationship and common prefix), console stats/doctor
 panel (read-only `/api/stats` + `/api/doctor`, escaped rendering, no
-inline handlers), 140 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+inline handlers, nonce-only CSP), OTLP/JSON trace export
+(`export --format otlp`, deterministic IDs, metadata-only attributes),
+152 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

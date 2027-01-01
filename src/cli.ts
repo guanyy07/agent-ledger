@@ -15,6 +15,7 @@ import {
 import { doctor, doctorToMarkdown, doctorToText } from "./doctor.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { autoBisectOracle, evaluateOracle, oracleBisectToMarkdown, oracleToMarkdown, parseOracleSpec } from "./oracle.js";
+import { exportOtlpTrace } from "./otlp.js";
 import { McpProxy } from "./proxy.js";
 import { replayMatrix, matrixToMarkdown } from "./matrix.js";
 import { resumePlan } from "./replay.js";
@@ -81,7 +82,12 @@ Usage:
   agent-ledger oracle bisect <runId> --spec file [--md]
                      first event prefix where the oracle verdict turns bad
   agent-ledger diff-bundle <base.json> <cand.json> [--md] [--fail-on ...]
-  agent-ledger export <runId> <file>     export a replay bundle
+  agent-ledger export <runId> <file> [--format bundle|otlp] [--policy file] [--force]
+                     export a run (default: replay bundle; --format otlp
+                     writes an OpenTelemetry OTLP/JSON trace for a
+                     Collector/Jaeger/Tempo; --policy embeds in bundles
+                     only; refuses to overwrite <file> without --force;
+                     a tampered chain is refused, exit 1)
   agent-ledger archive <runId> [--remove] [--force]   archive a finished run to archives/
   agent-ledger archives                  list archived runs
   agent-ledger restore <runId> [--as ID] restore an archived run
@@ -483,9 +489,45 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "export": {
-      if (!args[0] || !args[1]) { console.error("usage: export <runId> <file>"); return 2; }
-      writeFileSync(args[1], JSON.stringify(store.exportBundle(args[0], loadPolicy(args)), null, 2) + "\n");
-      console.log(`exported ${args[0]} -> ${args[1]}`);
+      const usage = "usage: export <runId> <file> [--format bundle|otlp] [--policy file] [--force]";
+      const format = flag(args, "--format") ?? "bundle";
+      const unknown = args.filter((x) => x.startsWith("--") &&
+        !["--format", "--policy", "--force"].includes(x));
+      const missingValue = ["--format", "--policy"].some((f) => {
+        const i = args.indexOf(f);
+        return i >= 0 && (args[i + 1] === undefined || args[i + 1].startsWith("--"));
+      });
+      const [runId, file] = positionals(args, ["--format", "--policy"]);
+      if (!runId || !file || positionals(args, ["--format", "--policy"]).length !== 2
+        || unknown.length || missingValue
+        || (format !== "bundle" && format !== "otlp")
+        || (format === "otlp" && flag(args, "--policy") !== undefined)) {
+        console.error(usage);
+        return 2;
+      }
+      // Fail closed before touching <file>: a tampered chain exports
+      // nothing, in either format (verification failure, exit 1).
+      const check = store.verify(runId);
+      if (!check.ok) {
+        console.error(`export: run ${runId} failed verification (${check.reason ?? "hash chain broken"}); refusing to export`);
+        return 1;
+      }
+      const payload = format === "otlp"
+        ? exportOtlpTrace(store, runId)
+        : store.exportBundle(runId, loadPolicy(args));
+      try {
+        // Never silently overwrite (same rule as attest --out / views
+        // save): O_EXCL create unless --force was explicit.
+        writeFileSync(file, JSON.stringify(payload, null, 2) + "\n",
+          args.includes("--force") ? undefined : { flag: "wx" });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+          console.error(`export: ${file} already exists (refusing to overwrite; pass --force to replace it)`);
+          return 2;
+        }
+        throw err;
+      }
+      console.log(`exported ${runId} (${format}) -> ${file}`);
       return 0;
     }
 

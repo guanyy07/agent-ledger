@@ -96,6 +96,10 @@
     "./stats": {
       "import": "./dist/src/stats.js",
       "types": "./dist/src/stats.d.ts"
+    },
+    "./otlp": {
+      "import": "./dist/src/otlp.js",
+      "types": "./dist/src/otlp.d.ts"
     }
   },
   "files": [
@@ -118,7 +122,10 @@
     "policy",
     "local-first",
     "trajectory-diff",
-    "llm"
+    "llm",
+    "opentelemetry",
+    "otlp",
+    "tracing"
   ],
   "license": "MIT",
   "main": "dist/src/index.js",

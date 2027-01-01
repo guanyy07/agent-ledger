@@ -1,6 +1,39 @@
 # Changelog
 
 ## [Unreleased]
+- OTLP/JSON trace export (0.7 direction): `agent-ledger export <runId>
+  <file> --format otlp` + `exportOtlpTrace(store, runId)` /
+  `runToOtlpTrace(meta, events)` library API (`src/otlp.ts`, new
+  `./otlp` subpath, zero new dependencies — the OTLP structure is
+  hand-written). One run becomes one trace in the documented
+  `resourceSpans -> scopeSpans -> spans` JSON shape for an OTel
+  Collector / Jaeger / Tempo: the run is the root span
+  (`run.started`/`run.finished` as span events; OK / ERROR / UNSET by
+  recorded outcome), paired `tool.call`+`tool.result` (replay's
+  callId/FIFO pairing), `llm.request`+`llm.response` (FIFO) and
+  approval request/decision become child spans with recorded
+  timestamps, and policy decisions, checkpoints, notes and unpaired
+  events are instant spans marked `agent_ledger.instant=true` (a
+  dangling call keeps UNSET status and no invented duration). Tool
+  errors, policy-denied calls, `deny` decisions, LLM error/HTTP ≥ 400
+  and denied approvals map to ERROR with the recorded message; status
+  follows the enforced policy decision, so dry-run would-be denies do
+  not mark spans ERROR. Trace/span IDs are deterministic (sha256 over
+  runId + seq, 32/16 hex, never all-zero); timestamps are
+  unix-nanosecond strings via BigInt with sub-millisecond precision
+  preserved and invalid dates rejected; clock-skewed pairs are clamped
+  and marked. Attributes are a metadata whitelist (tool/model names,
+  seq, decision, status codes, error messages) — tool args, prompts
+  and results are never exported, and whitelisted strings pass the
+  built-in redactor again at export time. The hash chain is verified
+  before export; a tampered run is refused (CLI exit 1, nothing
+  written), in both formats. Behaviour change: `export` (bundle
+  included) no longer silently overwrites an existing file — it
+  refuses unless `--force` is passed, matching `attest --out` and
+  `views save`; unknown flags / bad `--format` / `--policy` with
+  `--format otlp` are usage errors (exit 2). Structural OTLP/JSON
+  compatibility is test-asserted; not verified against a live
+  Collector/Jaeger/Tempo. Tests 144 → 152.
 - Console CSP tightening (security): the console page no longer ships
   `'unsafe-inline'` for scripts or styles. `GET /` mints a fresh
   per-response nonce (`node:crypto` `randomBytes`, base64url) and

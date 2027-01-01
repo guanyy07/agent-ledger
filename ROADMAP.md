@@ -219,6 +219,19 @@
       contexts a crafted identifier could break out of (stored XSS).
       `esc()` also escapes single quotes (safe in either attribute
       quoting); decide/fork/show URL-encode identifiers
+- [x] OTLP/JSON trace export: `export <runId> <file> --format otlp` +
+      `exportOtlpTrace`/`runToOtlpTrace` (`src/otlp.ts`, `./otlp`
+      subpath, hand-written OTLP, zero deps). Run = root span, paired
+      tool/LLM/approval events = child spans with recorded timestamps,
+      policy/checkpoint/unpaired events = instant spans marked
+      `agent_ledger.instant=true`; errors/denials map to ERROR with the
+      recorded message, running runs stay UNSET. Deterministic
+      sha256-derived trace/span IDs, BigInt unix-nano timestamps,
+      metadata-whitelist attributes only (no args/prompts/results,
+      redactor re-applied at export), chain verified before export
+      (tampered runs refused, exit 1). `export` in both formats now
+      refuses to overwrite without `--force`. Structural tests only —
+      not yet verified against a live Collector/Jaeger/Tempo
 - [x] Console CSP tightening: `GET /` serves a nonce-only CSP
       (`script-src`/`style-src` `'nonce-…'`, fresh per response,
       `Cache-Control: no-store`, plus `base-uri`/`frame-ancestors`/

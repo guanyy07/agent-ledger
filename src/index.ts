@@ -45,6 +45,8 @@ export type {
 } from "./diff.js";
 export { ReplayEngine, ReplayMissError, resumePlan, pairToolCalls } from "./replay.js";
 export type { ReplayMiss, ResumePlan, PairedToolCall, FanOutGroup, FanOutRequest, ToolPairing } from "./replay.js";
+export { runToOtlpTrace, exportOtlpTrace, otlpTraceId, isoToUnixNano } from "./otlp.js";
+export type { OtlpTrace, OtlpSpan, OtlpSpanEvent, OtlpKeyValue, OtlpAnyValue, OtlpOptions } from "./otlp.js";
 export { McpProxy } from "./proxy.js";
 export type { ProxyOptions } from "./proxy.js";
 export { createConsoleServer, serveConsole, consoleHtml } from "./server.js";
