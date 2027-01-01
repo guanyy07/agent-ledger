@@ -1,6 +1,35 @@
 # Changelog
 
 ## [Unreleased]
+- Whole-store doctor (0.6 direction, first item): `agent-ledger doctor
+  [--json] [--md]` + `doctor(root)` / `doctorToText` / `doctorToMarkdown`
+  library API (`src/doctor.ts`, `./doctor` subpath export). Read-only by
+  construction — it never constructs `LedgerStore`/`LedgerIndex` (both
+  create directories/files; the CLI handles `doctor` before store
+  construction, so checking a missing store does not create it), never
+  repairs, deletes or auto-refreshes the index, and one bad run never
+  stops the scan. Per run: hash-chain verification (seq contiguity,
+  event runId, prevHash, hash), meta agreement (headHash, eventCount,
+  status vs `run.finished` incl. ok flag, meta.runId vs directory,
+  schemaVersion, missing/corrupt meta or events, empty log, first event
+  not `run.started`), redaction consistency (meta profile vs
+  `run.started` ref; pre-profile runs reported as legacy), unfinished
+  runs, append locks graded orphaned/stale (>30s, matching the store's
+  steal threshold) vs active, stray meta temp files. Store-wide:
+  SQLite index reported missing/fresh/stale/corrupt/unchecked (index
+  present but Node < 22.5) — opened read-only via `node:sqlite`, rows
+  compared against the live JSONL store (run set, event_count,
+  head_hash, status, name, per-run event counts/max seq) in addition to
+  the stored fingerprint, so row tampering behind a matching
+  fingerprint is caught; a stale index is a warning (normal drift,
+  queries auto-refresh), a corrupt one an error. `views.json` is
+  strictly validated (hash pins; hand edits are errors, never
+  half-loaded). Disk usage: runs, events, total bytes under the root,
+  largest run, status breakdown. Severity grading is explicit:
+  tampering/corruption = `error` (CLI exit 1), unfinished run / stale
+  or active lock / stale index = `warning` (exit 0), absent optional
+  pieces = `info`; every finding carries a concrete fix command for
+  the operator to run. Tests 109 → 119.
 - Redaction profiles (0.5 direction, completing the 0.5 milestone):
   versioned, fingerprinted redaction rules (`src/redaction.ts` +
   `./redaction` subpath export). A profile is

@@ -88,6 +88,10 @@
     "./redaction": {
       "import": "./dist/src/redaction.js",
       "types": "./dist/src/redaction.d.ts"
+    },
+    "./doctor": {
+      "import": "./dist/src/doctor.js",
+      "types": "./dist/src/doctor.d.ts"
     }
   },
   "files": [

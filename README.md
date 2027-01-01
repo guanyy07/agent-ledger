@@ -99,6 +99,7 @@ agent-ledger attest verify <runId> <attestation.json> [--trust file] [--allow-un
 agent-ledger attest verify-bundle <bundle.json> [attestation.json]
 agent-ledger trust add <publicKey.pem> [--label name] | list | remove <keyId> | revoke <keyId> [--reason text]
 agent-ledger redaction [--profile file]   # profile + fingerprint as JSON (default: built-in)
+agent-ledger doctor [--json] [--md]   # whole-store integrity check (read-only)
 agent-ledger proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>
 agent-ledger serve [--port 4317]
 ```
@@ -466,6 +467,30 @@ the evidence set is auditable. Library: `parseQuerySpec`, `queryHash`,
 `LedgerIndex.queryStructured` / `selectRunIds`, `loadViewStore` /
 `saveView` / `removeView` (also the `agent-ledger/query` subpath).
 
+## Store doctor
+
+`verify <runId>` answers for one run; **`agent-ledger doctor`** answers
+for the whole store. It scans every run (hash chain, seq/runId integrity,
+meta head/count/status agreement with the log, redaction profile ref in
+`meta.json` vs `run.started`), flags unfinished runs and orphaned or
+active append locks, checks the optional SQLite index (present? stale?
+rows disagreeing with the JSONL truth — even behind a matching
+fingerprint), validates `views.json` against its hash pins, and reports
+disk usage (runs, events, total bytes, largest run).
+
+Doctor is **read-only by construction**: it never constructs the store
+or index (both create files), never repairs, deletes or auto-refreshes
+anything, and a single bad run never stops the scan. Findings are graded
+— corruption/tampering is an `error` (exit 1), an unfinished run, stale
+lock or stale index is a `warning` (exit 0), absent optional pieces (no
+index, no saved views, empty store) are `info` — and each finding carries
+the concrete command to fix it, for you to run. `--json` for machines,
+`--md` for PRs/incident notes. Library: `doctor(root)` /
+`doctorToText` / `doctorToMarkdown` (also the `agent-ledger/doctor`
+subpath). Honest boundary: doctor proves internal consistency; a chain
+rewritten *and* re-meta'd consistently is only caught by an external
+anchor — that is what attestation is for.
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -505,7 +530,10 @@ fan-out, policy impact simulator, signed attestation & trust store
 (Ed25519 sign/verify, revocation, offline bundle verification),
 run oracle & auto-bisect (good|bad|indeterminate invariants, first-bad
 prefix by binary search), structured query & saved views over the SQLite
-index (feeding simulator traffic selection and the console), 94 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+index (feeding simulator traffic selection and the console), versioned
+redaction profiles (fingerprinted; simulator/attestation know exactly
+what was hidden), whole-store doctor (read-only integrity check),
+119 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

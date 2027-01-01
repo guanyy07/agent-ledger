@@ -116,6 +116,28 @@
       `redaction [--profile file]` CLI; `proxy`/`demo`
       `--redaction-profile file`)
 
+## 0.6 — Store health
+- [x] Whole-store integrity check: `doctor [--json] [--md]` +
+      `doctor(root)`/`doctorToText`/`doctorToMarkdown` library API
+      (`src/doctor.ts`, `./doctor` subpath). Scans the entire root
+      read-only — it never constructs `LedgerStore`/`LedgerIndex`
+      (both create files), never repairs/deletes/auto-refreshes, and
+      one bad run never stops the scan. Per run: hash-chain verify
+      (seq/runId/prevHash/hash), meta agreement (headHash, eventCount,
+      status vs `run.finished`, runId vs directory, schemaVersion),
+      redaction profile ref (meta vs `run.started`, legacy runs
+      labelled), unfinished runs, orphaned/stale vs active append
+      locks (30s staleness, matching the store), stray temp files.
+      Store-wide: SQLite index present/fresh/stale/corrupt/unchecked
+      (Node < 22.5) — rows compared against the live JSONL store, not
+      just the stored fingerprint, opened read-only; `views.json`
+      hash-pin validation; disk usage (runs, events, total bytes,
+      largest run). Severity grading: tampering/corruption = error
+      (exit 1), unfinished run / stale lock / stale index = warning
+      (exit 0), absent optional pieces = info; every finding carries
+      an executable fix command for the operator. Empty/missing store
+      is healthy and is not created by checking it
+
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /
       `materializeGitSnapshot` check the recorded commit out into a

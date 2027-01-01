@@ -115,3 +115,20 @@ its fingerprint (fail-closed), forks inherit it, and
 and attestation signing/verification (`redactionFingerprint` in the
 signed payload, `null` for legacy runs, absent — and still verifiable —
 in pre-profile attestations).
+
+## Store doctor (0.6)
+
+`src/doctor.ts` is a read-only whole-store scan behind `doctor
+[--json] [--md]` and the `doctor(root)` library function. It deliberately
+constructs neither `LedgerStore` nor `LedgerIndex` — both create
+directories/files — and the CLI dispatches `doctor` before store
+construction, so checking a missing store does not create it. Each run
+is checked in isolation (chain, meta agreement, redaction ref,
+unfinished state, append-lock age) so one bad run never aborts the
+scan; the SQLite index is opened read-only and its rows are compared
+against the live JSONL store, not just its stored fingerprint;
+`views.json` goes through the strict hash-pinned parser. Findings are
+graded error (tampering/corruption, exit 1) / warning (unfinished run,
+stale lock, stale index) / info (absent optional pieces), each with an
+executable fix command. Doctor repairs and deletes nothing — the
+operator runs the suggested command, or doesn't.

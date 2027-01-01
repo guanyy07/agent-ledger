@@ -1,3 +1,5 @@
+export { doctor, doctorToMarkdown, doctorToText } from "./doctor.js";
+export type { DoctorReport, DoctorRunReport, DoctorIssue, DoctorSeverity, DoctorIndexReport, DoctorIndexStatus, DoctorViewsReport, DoctorOptions } from "./doctor.js";
 export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo, type ForkOptions } from "./store.js";
 export { replayMatrix, matrixToMarkdown } from "./matrix.js";
 export type { MatrixVariant, MatrixRow, ReplayMatrix } from "./matrix.js";

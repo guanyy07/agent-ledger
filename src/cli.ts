@@ -10,6 +10,7 @@ import {
 } from "./attest.js";
 import { bisectRuns } from "./bisect.js";
 import { diffRuns, diffToMarkdown } from "./diff.js";
+import { doctor, doctorToMarkdown, doctorToText } from "./doctor.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { autoBisectOracle, evaluateOracle, oracleBisectToMarkdown, oracleToMarkdown, parseOracleSpec } from "./oracle.js";
 import { McpProxy } from "./proxy.js";
@@ -48,6 +49,10 @@ Usage:
   agent-ledger list                      list runs
   agent-ledger show <runId>              timeline + verify + resume plan
   agent-ledger verify <runId>            verify the hash chain
+  agent-ledger doctor [--json] [--md]    whole-store integrity check (read-only:
+                     every run's chain/meta/redaction ref, unfinished runs,
+                     stale locks, SQLite index freshness, views.json hashes,
+                     disk usage; exit 1 on corruption, warnings exit 0)
   agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot] [--materialize DIR]
   agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR]  record checkpoint (+ git/fs snapshot)
   agent-ledger snapshot [DIR] [--fs]     print git snapshot as JSON (--fs: filesystem tree hash)
@@ -175,6 +180,19 @@ function attestationExitCode(results: AttestationResult[], allowUntrusted: boole
 
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...args] = argv;
+  // doctor is read-only and must not create the store it checks, so it
+  // runs before LedgerStore construction (which mkdirs the layout).
+  if (cmd === "doctor") {
+    const unknown = args.filter((x) => x !== "--json" && x !== "--md");
+    if (unknown.length || (args.includes("--json") && args.includes("--md"))) {
+      console.error("usage: doctor [--json] [--md]");
+      return 2;
+    }
+    const report = doctor();
+    console.log(args.includes("--json") ? JSON.stringify(report, null, 2)
+      : args.includes("--md") ? doctorToMarkdown(report) : doctorToText(report));
+    return report.ok ? 0 : 1;
+  }
   const store = new LedgerStore();
 
   switch (cmd) {
