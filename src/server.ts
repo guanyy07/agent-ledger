@@ -1,7 +1,9 @@
 import { createServer, type Server } from "node:http";
 import { diffRuns } from "./diff.js";
+import { doctor } from "./doctor.js";
 import { getView, loadViewStore, viewsPath } from "./query.js";
 import { resumePlan } from "./replay.js";
+import { stats } from "./stats.js";
 import { IndexVerificationError, LedgerIndex } from "./sqlite-index.js";
 import type { LedgerStore } from "./store.js";
 
@@ -11,8 +13,10 @@ import type { LedgerStore } from "./store.js";
  * a local-first tool, the ledger never leaves the machine unless you
  * explicitly export a replay bundle.
  *
- *   GET  /                        console UI (runs / timeline / approvals / diff)
+ *   GET  /                        console UI (health+stats / runs / timeline / approvals / diff)
  *   GET  /api/health              run/event/pending-approval counts
+ *   GET  /api/stats?since=&until= aggregate stats report (read-only)
+ *   GET  /api/doctor              whole-store integrity report (read-only)
  *   GET  /api/runs                run list
  *   GET  /api/runs/:id            meta + events + verify + resume plan
  *   GET  /api/diff?a=<id>&b=<id>  trajectory diff
@@ -38,7 +42,9 @@ html[data-theme=light]{color-scheme:light;--bg:#f6f7fb;--panel:#ffffff;--panel2:
 header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
 .brand{display:flex;gap:14px;align-items:center}.mark{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;font:800 26px ui-monospace,monospace;color:#0b0f1a}
 h1{font-size:26px;margin:0;letter-spacing:-.02em}h1 .muted{font-weight:500}.tagline{color:var(--muted);margin:2px 0 0}
-h2{font-size:17px;margin:0 0 4px}.sub{color:var(--muted);font-size:13px;margin:0 0 14px}
+h2{font-size:17px;margin:0 0 4px}h3{font-size:14px;margin:16px 0 6px}.sub{color:var(--muted);font-size:13px;margin:0 0 14px}
+.card.unhealthy{border-color:var(--bad);box-shadow:0 0 0 1px var(--bad),0 18px 50px rgba(0,0,0,.25)}
+#health ul{margin:8px 0;padding-left:20px}
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:18px;padding:20px;margin-top:18px;box-shadow:0 18px 50px rgba(0,0,0,.25)}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-top:22px}
 .stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:16px 18px}
@@ -84,6 +90,11 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
   <div class="stat pending"><b id="stat-pending">–</b><span>pending approvals</span></div>
   <div class="stat ok"><b id="stat-events">–</b><span>events recorded</span></div>
   <div class="stat"><b>127.0.0.1</b><span>local only · zero deps</span></div>
+</div>
+
+<div class="card" id="health-panel">
+  <h2>Store health &amp; stats</h2><p class="sub">doctor integrity verdict + aggregate stats — read-only, nothing is repaired from here</p>
+  <div id="health">…</div>
 </div>
 
 <div class="card">
@@ -132,11 +143,58 @@ async function api(path,opts){const r=await fetch(path,opts);if(!r.ok)throw new 
 function toggleTheme(){const h=document.documentElement;const next=h.dataset.theme==="light"?"dark":"light";h.dataset.theme=next;try{localStorage.setItem("aledger-theme",next)}catch(e){}}
 try{const t=localStorage.getItem("aledger-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}
 let tailSource=null;
+// Read-only stats/doctor panel. Every data-derived string (tool names,
+// error messages, doctor findings — all attacker-controllable via the
+// ledger) goes through esc() before innerHTML; nothing from the data is
+// placed in an attribute or inline-handler context. A failed load shows
+// the error, never blank or fabricated numbers.
+async function loadHealth(){
+  try{
+    const [st,doc]=await Promise.all([api("/api/stats"),api("/api/doctor")]);
+    const pct=r=>r==null?"n/a":(r*100).toFixed(1)+"%";
+    const byStatus=Object.entries(st.runs.byStatus).filter(([,v])=>v>0)
+      .map(([k,v])=>'<span class="pill">'+esc(k)+" "+esc(v)+"</span>").join("");
+    const findings=doc.issues.filter(i=>i.severity!=="info").slice(0,5);
+    const tools=st.tools.slice(0,8);
+    const errs=st.errors.top.slice(0,5);
+    $("health-panel").classList.toggle("unhealthy",!doc.ok);
+    $("health").innerHTML=
+      "<p>"+(doc.ok?'<span class="pill ok">doctor: healthy</span>'
+        :'<span class="pill fatal">doctor: UNHEALTHY</span>')+
+      ' <span class="pill'+(doc.summary.errors?" fatal":"")+'">errors '+esc(doc.summary.errors)+"</span>"+
+      ' <span class="pill'+(doc.summary.warnings?" warn":"")+'">warnings '+esc(doc.summary.warnings)+"</span>"+
+      ' <span class="pill">info '+esc(doc.summary.infos)+"</span>"+
+      ' <span class="pill">index '+esc(doc.index.status)+"</span></p>"+
+      (findings.length?("<ul>"+findings.map(i=>'<li><span class="'+(i.severity==="error"?"fatal":"warn")+'">'+
+        esc(i.severity)+"</span> <code>"+esc(i.code)+"</code> "+esc(i.message)+"</li>").join("")+"</ul>"):"")+
+      '<p><span class="pill">runs '+esc(st.runs.total)+"</span>"+byStatus+
+      '<span class="pill">events '+esc(st.events.total)+"</span>"+
+      '<span class="pill">error events '+esc(st.errors.total)+"</span></p>"+
+      (st.coverage.unreadableRuns.length
+        ?'<p class="warn">'+esc(st.coverage.unreadableRuns.length)+
+          " unreadable run(s) excluded from stats — see doctor findings</p>":"")+
+      "<h3>Tools by calls (failure rate over recorded results)</h3>"+
+      (tools.length?("<table><thead><tr><th>tool</th><th>calls</th><th>results</th><th>failures</th><th>failure rate</th></tr></thead><tbody>"+
+        tools.map(t=>"<tr><td><span class=kind>"+esc(t.tool)+"</span></td><td>"+esc(t.calls)+"</td><td>"+
+          esc(t.results)+"</td><td>"+esc(t.failures)+(t.denied?" ("+esc(t.denied)+" denied)":"")+
+          "</td><td>"+pct(t.failureRate)+"</td></tr>").join("")+"</tbody></table>")
+        :'<p class="muted">no tool calls recorded</p>')+
+      "<h3>Top errors</h3>"+
+      (errs.length?("<table><thead><tr><th>count</th><th>kind</th><th>tool</th><th>recorded message</th></tr></thead><tbody>"+
+        errs.map(g=>"<tr><td>"+esc(g.count)+"×</td><td>"+esc(g.kind)+"</td><td>"+esc(g.tool||"—")+
+          "</td><td>"+esc(g.message??"(no error message recorded)")+"</td></tr>").join("")+"</tbody></table>")
+        :'<p class="muted">no error events recorded</p>');
+  }catch(e){
+    $("health-panel").classList.remove("unhealthy");
+    $("health").innerHTML='<p class="fatal">failed to load stats/doctor: '+esc(e.message)+"</p>";
+  }
+}
 async function load(){
+  loadHealth();
   const q=encodeURIComponent($("search").value||""),st=encodeURIComponent($("status-filter").value||"");
   const [runs,approvals,views]=await Promise.all([api("/api/runs?q="+q+"&status="+st),api("/api/approvals"),api("/api/views").catch(()=>[])]);
   $("views").innerHTML=views.length?("<table><thead><tr><th>view</th><th>target</th><th>query</th><th>description</th><th></th></tr></thead><tbody>"+
-    views.map(v=>"<tr><td><code>"+esc(v.name)+"</code></td><td>"+esc(v.spec.target)+"</td><td><code>"+esc(v.queryHash.slice(0,12))+"…</code></td><td>"+esc(v.description||"")+'</td><td><button onclick="runView(\''+esc(v.name)+'\')">run</button></td></tr>').join("")+"</tbody></table>")
+    views.map(v=>"<tr><td><code>"+esc(v.name)+"</code></td><td>"+esc(v.spec.target)+"</td><td><code>"+esc(v.queryHash.slice(0,12))+"…</code></td><td>"+esc(v.description||"")+'</td><td><button onclick="runView(\\''+esc(v.name)+'\\')">run</button></td></tr>').join("")+"</tbody></table>")
     :'<div class="empty">no saved views — save one with <code>agent-ledger views save NAME --spec query.json</code></div>';
   const pending=approvals.filter(a=>a.status==="pending").length;
   $("status").textContent=runs.length+" run(s) · "+pending+" pending approval(s)";
@@ -145,10 +203,10 @@ async function load(){
   $("stat-events").textContent=runs.reduce((n,r)=>n+(r.eventCount||0),0);
   $("approvals").innerHTML=approvals.length?("<table><thead><tr><th>id</th><th>tool</th><th>args</th><th>status</th><th></th></tr></thead><tbody>"+
     approvals.map(a=>"<tr><td><code>"+esc(a.id)+"</code></td><td><span class=kind>"+esc(a.tool)+"</span></td><td><code>"+esc(JSON.stringify(a.args))+"</code></td><td><span class='badge "+esc(a.status)+"'>"+esc(a.status)+"</span></td><td>"+
-    (a.status==="pending"?'<button class="primary" onclick="decide(\''+a.id+'\',true)">approve</button> <button class="deny" onclick="decide(\''+a.id+'\',false)">deny</button>':esc(a.decidedBy||""))+"</td></tr>").join("")+"</tbody></table>")
+    (a.status==="pending"?'<button class="primary" onclick="decide(\\''+a.id+'\\',true)">approve</button> <button class="deny" onclick="decide(\\''+a.id+'\\',false)">deny</button>':esc(a.decidedBy||""))+"</td></tr>").join("")+"</tbody></table>")
     :'<div class="empty">no approvals queued — gated tool calls will appear here</div>';
   $("runs").innerHTML=runs.length?("<table><thead><tr><th>run</th><th>name</th><th>status</th><th>events</th><th>parent</th><th></th></tr></thead><tbody>"+
-    runs.map(r=>"<tr><td><code>"+esc(r.runId)+"</code></td><td>"+esc(r.name)+"</td><td><span class='badge "+esc(r.status)+"'>"+esc(r.status)+"</span></td><td>"+r.eventCount+"</td><td>"+esc(r.parentRunId?r.parentRunId+" @"+r.forkedAtSeq:"—")+'</td><td><button onclick="show(\''+r.runId+'\')">timeline</button> <button onclick="fork(\''+r.runId+'\')">fork</button></td></tr>').join("")+"</tbody></table>")
+    runs.map(r=>"<tr><td><code>"+esc(r.runId)+"</code></td><td>"+esc(r.name)+"</td><td><span class='badge "+esc(r.status)+"'>"+esc(r.status)+"</span></td><td>"+r.eventCount+"</td><td>"+esc(r.parentRunId?r.parentRunId+" @"+r.forkedAtSeq:"—")+'</td><td><button onclick="show(\\''+r.runId+'\\')">timeline</button> <button onclick="fork(\\''+r.runId+'\\')">fork</button></td></tr>').join("")+"</tbody></table>")
     :'<div class="empty">no runs yet — run <code>agent-ledger demo</code> or start the MCP proxy</div>';
   for(const id of ["diff-a","diff-b"]){const sel=$(id);const cur=sel.value;
     sel.innerHTML=runs.map(r=>'<option value="'+esc(r.runId)+'">'+esc(r.name)+" ("+esc(r.runId)+")</option>").join("");
@@ -212,6 +270,25 @@ export function createConsoleServer(store: LedgerStore): Server {
           json(200, { ok: true, runs: runs.length,
             events: runs.reduce((n, r) => n + r.eventCount, 0),
             pendingApprovals: store.listApprovals("pending").length });
+        } else if (req.method === "GET" && url.pathname === "/api/stats") {
+          // Read-only aggregate. Pass the root path, not the store:
+          // stats() constructs neither store nor index and creates
+          // nothing. Invalid since/until (or since after until) is a
+          // client error — 400 with the parser's message, never 500.
+          try {
+            json(200, stats(store.root, {
+              since: url.searchParams.get("since") ?? undefined,
+              until: url.searchParams.get("until") ?? undefined,
+            }));
+          } catch (err) {
+            json(400, { error: err instanceof Error ? err.message : String(err) });
+          }
+        } else if (req.method === "GET" && url.pathname === "/api/doctor") {
+          // Read-only integrity report, root path only (doctor()
+          // constructs nothing, repairs nothing). An unhealthy store
+          // is a successful report — 200 with ok:false — not an HTTP
+          // error; there is no fix/repair endpoint.
+          json(200, doctor(store.root));
         } else if (req.method === "GET" && url.pathname === "/api/runs") {
           const q = (url.searchParams.get("q") ?? "").toLowerCase().slice(0, 200);
           const status = url.searchParams.get("status") ?? "";

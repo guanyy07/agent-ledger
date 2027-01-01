@@ -1,6 +1,33 @@
 # Changelog
 
 ## [Unreleased]
+- Console stats/doctor surface (0.7 direction, third item): the local
+  web console gains read-only `GET /api/stats?since=ISO&until=ISO` and
+  `GET /api/doctor` endpoints (`src/server.ts`) plus a Store health &
+  stats panel in the UI. Both endpoints pass the store root path to
+  the existing `stats()`/`doctor()` — neither constructs a
+  `LedgerStore`/`LedgerIndex` for the check, creates or modifies
+  anything, or auto-repairs; there is no write path (POST returns
+  404) and the store is byte-identical after serving them. Invalid
+  `since`/`until` (including empty values and since-after-until) is a
+  `400` carrying the parser's message, never a `500`; an unhealthy
+  store is a successful doctor report (`200`, `ok: false`), not an
+  HTTP error. The panel shows the doctor verdict with findings
+  counted by severity (error findings highlighted, top non-info
+  findings listed), runs total/by status, event and error-event
+  counts, unreadable-run coverage, per-tool calls/results/failures
+  with failure rate over recorded results, and the top-error
+  ranking. Every data-derived string (tool names, recorded error
+  messages, doctor finding messages — all attacker-controllable via
+  ledger contents) is HTML-escaped before reaching `innerHTML` and
+  is never interpolated into an attribute or inline-handler context,
+  closing the stored-XSS path through a crafted tool name or error
+  message; a failed panel load displays the error instead of blank
+  or fabricated numbers. Also fixes a pre-existing console bug found
+  while wiring the panel: `\'` inside the HTML template literal
+  emitted a bare `'`, so the console's whole inline script was a
+  `SyntaxError` in the browser (dead UI); the emitted script is now
+  parse-checked by a regression test. Tests 134 → 137.
 - Run comparison (0.7 direction, second item): `agent-ledger diff <a>
   <b> [--json] [--md] [--text] [--policy file] [--fail-on
   fatal|warn|any|never]` + `compareRuns(root, a, b, opts)` /

@@ -28,7 +28,8 @@ and where did this run diverge from the last good one?*
 | **Fork / resume / replay** | Fork any run at any seq; resume plans mark completed writes as frozen and dangling calls as check-idempotency-first; frozen-tools replay fails closed on a miss. | `src/store.ts`, `src/replay.ts` |
 | **Diff / signals** | LCS trajectory alignment → `arg-drift` / `output-drift` / `added` / `removed` / `order-drift`, first-fork headline, write drift = `fatal` for CI, plus a signal score. | `src/diff.ts` |
 
-Plus a **local web console** (run list, timeline, approval queue, diff) and
+Plus a **local web console** (store health & stats panel, run list,
+timeline, approval queue, diff) and
 **replay bundles** — a single JSON file you can attach to a bug report or a
 PR, hash-verified on import.
 
@@ -490,7 +491,11 @@ the concrete command to fix it, for you to run. `--json` for machines,
 `doctorToText` / `doctorToMarkdown` (also the `agent-ledger/doctor`
 subpath). Honest boundary: doctor proves internal consistency; a chain
 rewritten *and* re-meta'd consistently is only caught by an external
-anchor — that is what attestation is for.
+anchor — that is what attestation is for. The console exposes the same
+report read-only at `GET /api/doctor` (an unhealthy store is a `200`
+report with `ok: false`, not an HTTP error; there is no repair
+endpoint) and shows the verdict plus findings by severity in its
+Store health & stats panel.
 
 ## Aggregate stats
 
@@ -518,7 +523,14 @@ in `data.body` are not parsed), so stats reports neither instead of
 inventing numbers (`coverage.notRecorded`). Library: `stats(root,
 {since, until})` / `statsToText` / `statsToMarkdown` (also the
 `agent-ledger/stats` subpath). Stats does not verify hash chains —
-that is doctor's job.
+that is doctor's job. The console serves the same report read-only at
+`GET /api/stats?since=ISO&until=ISO` (invalid bounds are a `400` with
+the parser's message, never a `500`) and renders runs by status,
+events, per-tool failure rates and the top-error ranking in its Store
+health & stats panel; every data-derived string (tool names, recorded
+error messages, doctor findings) is HTML-escaped before it reaches
+the DOM, and a failed panel load shows the error instead of blank or
+fabricated numbers.
 
 ## Run comparison
 
@@ -596,8 +608,9 @@ index (feeding simulator traffic selection and the console), versioned
 redaction profiles (fingerprinted; simulator/attestation know exactly
 what was hidden), whole-store doctor (read-only integrity check), aggregate stats
 (read-only, coverage-labelled), run comparison (read-only diff with run
-summaries, fork relationship and common prefix),
-134 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+summaries, fork relationship and common prefix), console stats/doctor
+panel (read-only `/api/stats` + `/api/doctor`, escaped rendering),
+137 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

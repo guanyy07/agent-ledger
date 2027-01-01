@@ -131,7 +131,10 @@ against the live JSONL store, not just its stored fingerprint;
 graded error (tampering/corruption, exit 1) / warning (unfinished run,
 stale lock, stale index) / info (absent optional pieces), each with an
 executable fix command. Doctor repairs and deletes nothing — the
-operator runs the suggested command, or doesn't.
+operator runs the suggested command, or doesn't. The console serves
+the same report read-only at `GET /api/doctor` (root path passed to
+`doctor()`, nothing constructed or repaired; an unhealthy store is a
+200 report with `ok: false`).
 
 ## Aggregate stats (0.7)
 
@@ -152,7 +155,13 @@ none), and unreadable runs are excluded from all aggregates and listed
 with reasons rather than half-counted. The window bounds
 `meta.createdAt` inclusively, as run queries do. Stats deliberately
 does not verify hash chains; integrity is doctor's job, aggregation is
-stats'.
+stats'. The console serves it read-only at
+`GET /api/stats?since=&until=` (invalid bounds are a 400, never a
+500) and renders it with the doctor verdict in a Store health &
+stats panel; all data-derived strings are HTML-escaped before
+`innerHTML` (tool names and error messages are attacker-controllable
+ledger content), and a failed load shows the error rather than
+fabricated numbers.
 
 ## Run comparison (0.7)
 

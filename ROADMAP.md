@@ -193,6 +193,24 @@
       events, invalid ts, unnamed tools, model-less llm.requests) is
       surfaced as warnings. Comparison does not verify hash chains
       (doctor does)
+- [x] Console stats/doctor surface: read-only `GET /api/stats`
+      (`?since=&until=` bound `meta.createdAt` as in the CLI; invalid
+      bounds are a 400 with the parser's message, never a 500) and
+      `GET /api/doctor` (unhealthy store = 200 report with `ok: false`)
+      in `src/server.ts`, plus a Store health & stats panel in the
+      console UI (doctor verdict with findings counted by severity and
+      error findings highlighted, runs total/by status, events,
+      per-tool failure rates, top-error ranking). Both endpoints pass
+      the store root path to the existing `stats()`/`doctor()` — no
+      store/index is constructed for them, no write or auto-repair
+      path is added (POST is 404), and the store is byte-identical
+      after. Every data-derived string rendered by the panel (tool
+      names, recorded error messages, doctor findings — all
+      attacker-controllable via the ledger) is HTML-escaped before
+      `innerHTML` and never placed in an attribute/inline-handler
+      context, so stored XSS via a crafted tool name or error message
+      cannot execute; a failed panel load shows the error rather than
+      blank or fabricated numbers
 
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /
