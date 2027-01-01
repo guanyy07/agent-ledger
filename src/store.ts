@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, sha256 } from "./hash.js";
@@ -48,6 +48,119 @@ export function isValidLedgerId(id: unknown): id is string {
 
 function assertValidLedgerId(id: string, kind: "run" | "approval"): void {
   if (!isValidLedgerId(id)) throw new Error(`invalid ${kind} id: ${id}`);
+}
+
+const EVENT_KINDS: ReadonlySet<string> = new Set<EventKind>([
+  "run.started", "run.finished", "llm.request", "llm.response",
+  "tool.call", "tool.result", "policy.decision", "approval.requested",
+  "approval.granted", "approval.denied", "checkpoint", "fork.created",
+  "signal", "note",
+]);
+const RUN_STATUSES: ReadonlySet<string> = new Set([
+  "running", "finished", "failed", "forked",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isParseableTimestamp(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * Structural + source-chain validation for an untrusted replay bundle,
+ * run before import writes anything. `bundleHash` alone proves nothing
+ * about shape — anyone can recompute it — and import used to trust the
+ * rest: a bundle whose meta was just `{runId}` imported "successfully"
+ * and verified ok, then crashed `list` (no status) and the console (no
+ * labels); wrong-typed labels/status/timestamps and a traversal
+ * `parentRunId` were stored verbatim; and because import re-chains
+ * events under the target id without first checking the source chain,
+ * garbage `prevHash`/`hash` values were laundered into a freshly
+ * verified run. A seq gap was caught only by the post-write verify,
+ * which left the half-imported run in place and blocked re-import
+ * under the same id. So: meta and every event must match the recorded
+ * shapes, seq must be contiguous, the source hash chain must verify
+ * as-is, and meta's eventCount/headHash must agree with the log —
+ * all before the run directory is touched. Unknown extra fields are
+ * preserved (attested bundles carry them); legacy bundles without
+ * `schemaVersion`/`redaction` still import.
+ */
+function validateBundleForImport(bundle: ReplayBundle): void {
+  const refuse = (why: string): Error =>
+    new Error(`refusing to import bundle: ${why}`);
+  const meta: unknown = bundle.meta;
+  if (!isPlainObject(meta)) throw refuse("meta is not an object");
+  if (typeof meta.runId !== "string" || meta.runId.length === 0) {
+    throw refuse("meta.runId is not a non-empty string");
+  }
+  if (meta.schemaVersion !== undefined
+    && (!Number.isInteger(meta.schemaVersion) || (meta.schemaVersion as number) < 0)) {
+    throw refuse(`meta.schemaVersion is ${JSON.stringify(meta.schemaVersion)}`);
+  }
+  if ((meta.schemaVersion as number | undefined ?? 1) > 1) {
+    throw refuse(`unsupported ledger schemaVersion ${meta.schemaVersion} (this build reads <= 1)`);
+  }
+  if (typeof meta.name !== "string") throw refuse("meta.name is not a string");
+  if (typeof meta.status !== "string" || !RUN_STATUSES.has(meta.status)) {
+    throw refuse(`meta.status is not a known run status: ${JSON.stringify(meta.status)}`);
+  }
+  if (!isParseableTimestamp(meta.createdAt)) throw refuse("meta.createdAt is not a parseable timestamp");
+  if (!isParseableTimestamp(meta.updatedAt)) throw refuse("meta.updatedAt is not a parseable timestamp");
+  if (!isPlainObject(meta.labels)
+    || !Object.values(meta.labels).every((v) => typeof v === "string")) {
+    throw refuse("meta.labels is not an object of string values");
+  }
+  if (meta.parentRunId !== undefined && !isValidLedgerId(meta.parentRunId)) {
+    throw refuse(`meta.parentRunId is not a valid run id: ${JSON.stringify(meta.parentRunId)}`);
+  }
+  if (meta.forkedAtSeq !== undefined
+    && (!Number.isInteger(meta.forkedAtSeq) || (meta.forkedAtSeq as number) < 0)) {
+    throw refuse(`meta.forkedAtSeq is ${JSON.stringify(meta.forkedAtSeq)}`);
+  }
+  if (!Number.isInteger(meta.eventCount) || (meta.eventCount as number) < 0) {
+    throw refuse(`meta.eventCount is ${JSON.stringify(meta.eventCount)}`);
+  }
+  if (typeof meta.headHash !== "string" || meta.headHash.length === 0) {
+    throw refuse("meta.headHash is not a non-empty string");
+  }
+  if (!Array.isArray(bundle.events)) throw refuse("events is not an array");
+  let prev = "genesis";
+  for (const [i, raw] of bundle.events.entries()) {
+    const event: unknown = raw;
+    if (!isPlainObject(event)) throw refuse(`events[${i}] is not an object`);
+    if (event.seq !== i) {
+      throw refuse(`events[${i}] has seq ${JSON.stringify(event.seq)} (seq must be contiguous from 0)`);
+    }
+    if (event.runId !== meta.runId) {
+      throw refuse(`event seq ${i} belongs to a different run: ${JSON.stringify(event.runId)}`);
+    }
+    if (typeof event.kind !== "string" || !EVENT_KINDS.has(event.kind)) {
+      throw refuse(`event seq ${i} has unknown kind ${JSON.stringify(event.kind)}`);
+    }
+    if (!isParseableTimestamp(event.ts)) {
+      throw refuse(`event seq ${i} ts is not a parseable timestamp`);
+    }
+    if (!isPlainObject(event.data)) throw refuse(`event seq ${i} data is not an object`);
+    if (event.tool !== undefined && typeof event.tool !== "string") {
+      throw refuse(`event seq ${i} tool is not a string`);
+    }
+    if (event.prevHash !== prev) {
+      throw refuse(`hash chain broken at seq ${i}: prevHash mismatch`);
+    }
+    const { hash, ...rest } = event;
+    if (typeof hash !== "string" || eventHash(rest as Omit<LedgerEvent, "hash">) !== hash) {
+      throw refuse(`hash chain broken at seq ${i}: hash mismatch (tampered or corrupted)`);
+    }
+    prev = hash;
+  }
+  if (meta.eventCount !== bundle.events.length) {
+    throw refuse(`meta.eventCount ${meta.eventCount} does not match ${bundle.events.length} events`);
+  }
+  if (meta.headHash !== prev) {
+    throw refuse("meta.headHash does not match the bundle log head");
+  }
 }
 
 export interface ArchiveInfo {
@@ -760,12 +873,18 @@ export class LedgerStore {
   }
 
   importBundle(bundle: ReplayBundle, opts: { asRunId?: string } = {}): RunMeta {
-    if (bundle.format !== "agent-ledger/replay-bundle" || bundle.version !== 1) {
+    if (!bundle || typeof bundle !== "object"
+      || bundle.format !== "agent-ledger/replay-bundle" || bundle.version !== 1) {
       throw new Error("unsupported bundle format/version");
     }
     if (hashValue({ meta: bundle.meta, events: bundle.events }) !== bundle.bundleHash) {
       throw new Error("bundle hash mismatch — bundle was modified after export");
     }
+    // Shape + source chain, before anything is written (see
+    // validateBundleForImport): a recomputed bundleHash must not be
+    // enough to store a meta/events shape the rest of the system
+    // cannot read, or to launder a broken chain via re-chaining.
+    validateBundleForImport(bundle);
     // A bundle carrying a redaction profile must prove it: strict parse,
     // fingerprint re-check, and agreement with the run.started ref —
     // checked before anything is written, so a forged profile (even with
@@ -777,6 +896,7 @@ export class LedgerStore {
     const runId = opts.asRunId ?? bundle.meta.runId;
     const dir = this.runDir(runId);
     if (existsSync(join(dir, "meta.json"))) throw new Error(`run already exists: ${runId} (pass asRunId to import under a new id)`);
+    const dirExisted = existsSync(dir);
     mkdirSync(dir, { recursive: true });
     const events = bundle.events.map((e) => ({ ...e, runId }));
     let prev = "genesis";
@@ -786,14 +906,28 @@ export class LedgerStore {
       e.hash = eventHash(rest);
       prev = e.hash;
     }
-    writeFileSync(join(dir, "events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n") + (events.length ? "\n" : ""));
     const meta: RunMeta = {
       ...bundle.meta, runId, eventCount: events.length, headHash: prev,
       ...(redaction.record ? { redaction: redaction.record } : {}),
     };
-    this.writeMeta(meta);
-    const check = this.verify(runId);
-    if (!check.ok) throw new Error(`imported run failed verification: ${check.reason}`);
+    try {
+      writeFileSync(join(dir, "events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n") + (events.length ? "\n" : ""));
+      this.writeMeta(meta);
+      const check = this.verify(runId);
+      if (!check.ok) throw new Error(`imported run failed verification: ${check.reason}`);
+    } catch (err) {
+      // A failed import must not leave a half-imported run behind: it
+      // would list as a real run and block re-import under the same id.
+      // Remove only the files import wrote (and the directory, if
+      // import created it and it is now empty).
+      for (const f of ["events.jsonl", "meta.json"]) {
+        try { unlinkSync(join(dir, f)); } catch { /* never written */ }
+      }
+      if (!dirExisted) {
+        try { rmdirSync(dir); } catch { /* not empty; leave it */ }
+      }
+      throw err;
+    }
     return meta;
   }
 

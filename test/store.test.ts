@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LedgerStore } from "../src/store.js";
+import { LedgerStore, eventHash } from "../src/store.js";
 import { containsSecret, hashValue } from "../src/hash.js";
 
 const fresh = () => new LedgerStore(mkdtempSync(join(tmpdir(), "aledger-")));
@@ -177,4 +177,112 @@ test("path traversal: approval ids cannot escape the approvals queue", () => {
   // Normal ids still work end to end.
   s.createApproval({ id: "apr_ok", runId: r.runId, tool: "write_file", args: {}, reason: "t" });
   assert.equal(s.decideApproval("apr_ok", true, "test").status, "granted");
+});
+
+test("bundle import: structurally invalid meta/events refused before writing, even with recomputed hashes", () => {
+  // bundleHash is recomputed for every forgery below, so only shape
+  // validation can catch them. Before the fix, a meta of just {runId}
+  // imported and verified ok, then crashed `list` (status.padEnd) and
+  // the console (labels); wrong-typed fields were stored verbatim.
+  const src = fresh();
+  const r = src.createRun("orig");
+  src.append(r.runId, "note", { text: "hi" });
+  const good = src.exportBundle(r.runId);
+  // Re-chain events + fix meta head/count + bundleHash after a mutation,
+  // so the forgery is internally consistent apart from the one defect.
+  const rechain = (b: typeof good) => {
+    let prev = "genesis";
+    for (const e of b.events) {
+      e.prevHash = prev;
+      const { hash: _old, ...rest } = e;
+      e.hash = eventHash(rest);
+      prev = e.hash;
+    }
+    b.meta.eventCount = b.events.length;
+    b.meta.headHash = prev;
+    b.bundleHash = hashValue({ meta: b.meta, events: b.events });
+    return b;
+  };
+  const forgeries: Array<[string, (b: typeof good) => void]> = [
+    ["meta is only {runId}", (b) => { b.meta = { runId: r.runId } as never; }],
+    ["labels is a string", (b) => { b.meta.labels = "nope" as never; }],
+    ["label value is not a string", (b) => { b.meta.labels = { n: 1 } as never; }],
+    ["status is unknown", (b) => { b.meta.status = "pwned" as never; }],
+    ["createdAt is a number", (b) => { b.meta.createdAt = 123 as never; }],
+    ["parentRunId traverses", (b) => { b.meta.parentRunId = "../etc"; }],
+    ["forkedAtSeq is negative", (b) => { b.meta.forkedAtSeq = -3; }],
+    ["schemaVersion from the future", (b) => { b.meta.schemaVersion = 2; }],
+    ["event data is a string", (b) => { b.events[1].data = "nope" as never; rechain(b); }],
+    ["event kind is unknown", (b) => { b.events[1].kind = "bogus.kind" as never; rechain(b); }],
+    ["event ts is unparseable", (b) => { b.events[1].ts = "not-a-date"; rechain(b); }],
+    ["event tool is not a string", (b) => { b.events[1].tool = 42 as never; rechain(b); }],
+  ];
+  for (const [label, mutate] of forgeries) {
+    const forged = structuredClone(good);
+    mutate(forged);
+    if (!label.startsWith("event")) {
+      forged.bundleHash = hashValue({ meta: forged.meta, events: forged.events });
+    }
+    const dst = fresh();
+    assert.throws(() => dst.importBundle(forged), /refusing to import bundle/, label);
+    assert.equal(existsSync(join(dst.root, "runs", r.runId)), false, label);
+    assert.equal(dst.listRuns().length, 0, label);
+  }
+  // The unmutated bundle still imports, also under a new id.
+  const dst = fresh();
+  assert.equal(dst.importBundle(structuredClone(good)).runId, r.runId);
+  assert.equal(dst.importBundle(structuredClone(good), { asRunId: "run_copy" }).runId, "run_copy");
+  assert.equal(dst.verify("run_copy").ok, true);
+});
+
+test("bundle import: broken source chain refused (not laundered by re-chaining), id reusable after refusal", () => {
+  const now = new Date().toISOString();
+  const meta = {
+    runId: "run_legacy", name: "legacy", status: "finished",
+    createdAt: now, updatedAt: now, eventCount: 1, headHash: "", labels: {},
+  };
+  const note = {
+    seq: 0, runId: "run_legacy", kind: "note", ts: now,
+    data: { text: "hi" }, prevHash: "genesis", hash: "",
+  };
+  note.hash = eventHash((({ hash: _h, ...rest }) => rest)(note) as never);
+  meta.headHash = note.hash;
+  const bundleOf = (m: unknown, events: unknown) => ({
+    format: "agent-ledger/replay-bundle", version: 1, exportedAt: now,
+    meta: m, events, bundleHash: hashValue({ meta: m, events }),
+  }) as never;
+
+  const s = fresh();
+  // Garbage hash/prevHash with a recomputed bundleHash used to import
+  // fine: re-chaining overwrote the evidence and verify() said ok.
+  const garbageHash = { ...note, hash: "deadbeef" };
+  assert.throws(
+    () => s.importBundle(bundleOf({ ...meta, headHash: "deadbeef" }, [garbageHash])),
+    /hash chain broken at seq 0: hash mismatch/);
+  const garbagePrev = { ...note, prevHash: "deadbeef" };
+  garbagePrev.hash = eventHash((({ hash: _h, ...rest }) => rest)(garbagePrev) as never);
+  assert.throws(
+    () => s.importBundle(bundleOf({ ...meta, headHash: garbagePrev.hash }, [garbagePrev])),
+    /hash chain broken at seq 0: prevHash mismatch/);
+  // Seq gap: previously caught only by post-write verify, leaving a
+  // half-imported run that blocked re-import under the same id.
+  const gap = { ...note, seq: 5 };
+  gap.hash = eventHash((({ hash: _h, ...rest }) => rest)(gap) as never);
+  assert.throws(
+    () => s.importBundle(bundleOf({ ...meta, headHash: gap.hash }, [gap])),
+    /seq must be contiguous/);
+  // Meta disagreeing with the log.
+  assert.throws(
+    () => s.importBundle(bundleOf({ ...meta, eventCount: 7 }, [note])),
+    /eventCount 7 does not match/);
+  assert.throws(
+    () => s.importBundle(bundleOf({ ...meta, headHash: "deadbeef" }, [note])),
+    /headHash does not match/);
+  assert.equal(existsSync(join(s.root, "runs", "run_legacy")), false);
+  assert.equal(s.listRuns().length, 0);
+  // A legacy bundle (no schemaVersion, no redaction record) with a
+  // sound chain still imports under the same id the refusals used.
+  const imported = s.importBundle(bundleOf(meta, [note]));
+  assert.equal(imported.runId, "run_legacy");
+  assert.equal(s.verify("run_legacy").ok, true);
 });

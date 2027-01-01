@@ -1,6 +1,29 @@
 # Changelog
 
 ## [Unreleased]
+- Bundle import validation (security/data integrity): `importBundle`
+  now validates the bundle's shape and source hash chain before
+  writing anything. Previously only `bundleHash` (recomputable by
+  anyone) and the redaction record were checked, so a crafted bundle
+  whose meta was just `{runId}` imported "successfully" and verified
+  ok, then crashed `list` (no `status`) and the console (no
+  `labels`); wrong-typed labels/status/timestamps, an unknown event
+  kind, non-object event `data` and a traversal `parentRunId` were
+  stored verbatim; and because import re-chains events under the
+  target id without first checking the source chain, garbage
+  `prevHash`/`hash` values were laundered into a freshly verified
+  run (all reproduced before the fix). A seq gap was caught only by
+  the post-write verify, which left the half-imported run in place
+  and blocked re-import under the same id. Meta must now match the
+  recorded shape (known status, parseable timestamps, string-valued
+  labels, valid `parentRunId`, schema ≤ 1), every event must match
+  the recorded shape (known kind, parseable `ts`, object `data`,
+  contiguous seq, matching runId), the source chain must verify
+  as-is, and meta `eventCount`/`headHash` must agree with the log —
+  all refused before the run directory is touched, and a post-write
+  verification failure now rolls back the files import wrote.
+  Unknown extra fields are preserved and legacy bundles (no
+  `schemaVersion`/`redaction`) still import. Tests 165 → 167.
 - Redaction hardening (security): a value under a secret-matching key is
   now hidden wholesale whatever its type. Previously only strings were
   redacted, so credential objects (`{password: {value: "…"}}`,

@@ -27,7 +27,12 @@ Format:
 Guarantees:
 - Export refuses a run whose hash chain does not verify.
 - Import recomputes `bundleHash` and rejects modified bundles, then
-  re-chains events under the (possibly new) run id and verifies again.
+  validates the meta/event shapes and the source hash chain (contiguous
+  seq, `prevHash`/`hash` linkage, meta `eventCount`/`headHash` agreeing
+  with the log) before writing anything — a recomputed `bundleHash`
+  alone cannot smuggle in a malformed meta or launder a broken chain.
+  Only then does it re-chain events under the (possibly new) run id and
+  verify again; a failed import leaves no half-imported run behind.
 - Events were redacted before they were ever written, so bundles do not
   carry live secrets — still, review a bundle before sharing it publicly;
   prompts and file contents are in there by design.
