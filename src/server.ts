@@ -81,8 +81,8 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
     <p class="tagline">What did the agent do, what was it allowed to do, and where did it diverge?</p>
   </div></div>
   <div class="row"><span class="live"><span class="dot"></span><span id="status">loading…</span></span>
-  <button onclick="toggleTheme()" title="toggle theme">◐ theme</button>
-  <button class="primary" onclick="load()">↻ refresh</button></div>
+  <button data-action="theme" title="toggle theme">◐ theme</button>
+  <button class="primary" data-action="refresh">↻ refresh</button></div>
 </header>
 
 <div class="stats">
@@ -105,8 +105,8 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 <div class="card">
   <h2>Runs</h2><p class="sub">hash-chained, append-only, secrets redacted before disk</p>
   <div class="row" style="margin-bottom:14px">
-    <input id="search" type="search" placeholder="search runs (name / id / label)" oninput="load()">
-    <select id="status-filter" onchange="load()"><option value="">any status</option><option>running</option><option>finished</option><option>failed</option><option>forked</option></select>
+    <input id="search" type="search" placeholder="search runs (name / id / label)">
+    <select id="status-filter"><option value="">any status</option><option>running</option><option>finished</option><option>failed</option><option>forked</option></select>
   </div>
   <div id="runs">…</div>
 </div>
@@ -126,7 +126,7 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 <div class="card">
   <h2>Trajectory diff</h2><p class="sub">first fork point, downstream cascade folded away</p>
   <div class="row"><select id="diff-a"></select><span class="muted">→</span><select id="diff-b"></select>
-  <button class="primary" onclick="runDiff()">diff</button></div>
+  <button class="primary" data-action="diff">diff</button></div>
   <div id="diff" style="margin-top:14px"></div>
 </div>
 
@@ -138,7 +138,7 @@ pre{overflow:auto;background:rgba(148,163,184,.08);border:1px solid var(--line);
 </div>
 <script>
 const $=id=>document.getElementById(id);
-const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,opts){const r=await fetch(path,opts);if(!r.ok)throw new Error(await r.text());return r.json()}
 function toggleTheme(){const h=document.documentElement;const next=h.dataset.theme==="light"?"dark":"light";h.dataset.theme=next;try{localStorage.setItem("aledger-theme",next)}catch(e){}}
 try{const t=localStorage.getItem("aledger-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}
@@ -194,7 +194,7 @@ async function load(){
   const q=encodeURIComponent($("search").value||""),st=encodeURIComponent($("status-filter").value||"");
   const [runs,approvals,views]=await Promise.all([api("/api/runs?q="+q+"&status="+st),api("/api/approvals"),api("/api/views").catch(()=>[])]);
   $("views").innerHTML=views.length?("<table><thead><tr><th>view</th><th>target</th><th>query</th><th>description</th><th></th></tr></thead><tbody>"+
-    views.map(v=>"<tr><td><code>"+esc(v.name)+"</code></td><td>"+esc(v.spec.target)+"</td><td><code>"+esc(v.queryHash.slice(0,12))+"…</code></td><td>"+esc(v.description||"")+'</td><td><button onclick="runView(\\''+esc(v.name)+'\\')">run</button></td></tr>').join("")+"</tbody></table>")
+    views.map(v=>"<tr><td><code>"+esc(v.name)+"</code></td><td>"+esc(v.spec.target)+"</td><td><code>"+esc(v.queryHash.slice(0,12))+"…</code></td><td>"+esc(v.description||"")+'</td><td><button data-action="run-view" data-id="'+esc(v.name)+'">run</button></td></tr>').join("")+"</tbody></table>")
     :'<div class="empty">no saved views — save one with <code>agent-ledger views save NAME --spec query.json</code></div>';
   const pending=approvals.filter(a=>a.status==="pending").length;
   $("status").textContent=runs.length+" run(s) · "+pending+" pending approval(s)";
@@ -203,10 +203,10 @@ async function load(){
   $("stat-events").textContent=runs.reduce((n,r)=>n+(r.eventCount||0),0);
   $("approvals").innerHTML=approvals.length?("<table><thead><tr><th>id</th><th>tool</th><th>args</th><th>status</th><th></th></tr></thead><tbody>"+
     approvals.map(a=>"<tr><td><code>"+esc(a.id)+"</code></td><td><span class=kind>"+esc(a.tool)+"</span></td><td><code>"+esc(JSON.stringify(a.args))+"</code></td><td><span class='badge "+esc(a.status)+"'>"+esc(a.status)+"</span></td><td>"+
-    (a.status==="pending"?'<button class="primary" onclick="decide(\\''+a.id+'\\',true)">approve</button> <button class="deny" onclick="decide(\\''+a.id+'\\',false)">deny</button>':esc(a.decidedBy||""))+"</td></tr>").join("")+"</tbody></table>")
+    (a.status==="pending"?'<button class="primary" data-action="approve" data-id="'+esc(a.id)+'">approve</button> <button class="deny" data-action="deny" data-id="'+esc(a.id)+'">deny</button>':esc(a.decidedBy||""))+"</td></tr>").join("")+"</tbody></table>")
     :'<div class="empty">no approvals queued — gated tool calls will appear here</div>';
   $("runs").innerHTML=runs.length?("<table><thead><tr><th>run</th><th>name</th><th>status</th><th>events</th><th>parent</th><th></th></tr></thead><tbody>"+
-    runs.map(r=>"<tr><td><code>"+esc(r.runId)+"</code></td><td>"+esc(r.name)+"</td><td><span class='badge "+esc(r.status)+"'>"+esc(r.status)+"</span></td><td>"+r.eventCount+"</td><td>"+esc(r.parentRunId?r.parentRunId+" @"+r.forkedAtSeq:"—")+'</td><td><button onclick="show(\\''+r.runId+'\\')">timeline</button> <button onclick="fork(\\''+r.runId+'\\')">fork</button></td></tr>').join("")+"</tbody></table>")
+    runs.map(r=>"<tr><td><code>"+esc(r.runId)+"</code></td><td>"+esc(r.name)+"</td><td><span class='badge "+esc(r.status)+"'>"+esc(r.status)+"</span></td><td>"+r.eventCount+"</td><td>"+esc(r.parentRunId?r.parentRunId+" @"+r.forkedAtSeq:"—")+'</td><td><button data-action="show" data-id="'+esc(r.runId)+'">timeline</button> <button data-action="fork" data-id="'+esc(r.runId)+'">fork</button></td></tr>').join("")+"</tbody></table>")
     :'<div class="empty">no runs yet — run <code>agent-ledger demo</code> or start the MCP proxy</div>';
   for(const id of ["diff-a","diff-b"]){const sel=$(id);const cur=sel.value;
     sel.innerHTML=runs.map(r=>'<option value="'+esc(r.runId)+'">'+esc(r.name)+" ("+esc(r.runId)+")</option>").join("");
@@ -219,12 +219,12 @@ async function runView(name){
     $("view-result").innerHTML="<p><span class=pill>"+esc(name)+"</span> "+r.count+" of "+r.total+" "+esc(r.target)+(r.truncated?" (truncated by limit)":"")+" · query <code>"+esc(r.queryHash.slice(0,12))+"…</code></p><pre>"+esc(JSON.stringify(r.results,null,2))+"</pre>";
   }catch(e){$("view-result").innerHTML='<p class="fatal">'+esc(e.message)+"</p>"}
 }
-async function decide(id,granted){await api("/api/approvals/"+id,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({granted})});load()}
-async function fork(id){const r=await api("/api/runs/"+id+"/fork",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});await load();show(r.runId)}
+async function decide(id,granted){await api("/api/approvals/"+encodeURIComponent(id),{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({granted})});load()}
+async function fork(id){const r=await api("/api/runs/"+encodeURIComponent(id)+"/fork",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});await load();show(r.runId)}
 function eventRow(e){return "<tr><td>"+e.seq+"</td><td><span class=kind>"+esc(e.kind)+"</span></td><td>"+esc(e.tool||"")+"</td><td><code>"+esc(JSON.stringify(e.data))+"</code></td><td class=muted><code>"+esc(e.hash.slice(0,8))+"</code></td></tr>"}
 async function show(id){
   if(tailSource){tailSource.close();tailSource=null}
-  const d=await api("/api/runs/"+id);
+  const d=await api("/api/runs/"+encodeURIComponent(id));
   tailSource=new EventSource("/api/runs/"+encodeURIComponent(id)+"/stream?after="+(d.events.length?d.events[d.events.length-1].seq:-1));
   tailSource.onmessage=ev=>{const e=JSON.parse(ev.data);const t=$("timeline").querySelector("tbody");
     if(t){const tr=document.createElement("tr");tr.innerHTML=eventRow(e).slice(4,-5);t.appendChild(tr)}};
@@ -241,6 +241,24 @@ async function runDiff(){
     "<table><thead><tr><th>baseline</th><th>kind / severity</th><th>candidate</th><th>detail</th></tr></thead><tbody>"+
     d.entries.map(e=>"<tr><td>"+(e.baselineSeq??"—")+" "+esc(e.tool||"")+'</td><td class="'+esc(e.severity)+'">'+esc(e.kind)+" / "+esc(e.severity)+"</td><td>"+(e.candidateSeq??"—")+" "+esc(e.tool||"")+"</td><td>"+esc(e.detail)+"</td></tr>").join("")+"</tbody></table>";
 }
+// No inline handlers anywhere: clicks are delegated and identifiers
+// travel only in esc()'d data-id attributes, read back via dataset —
+// a crafted view name / runId / approval id can never break out into
+// a JS-string or handler context (stored-XSS hardening).
+document.addEventListener("click",e=>{
+  const b=e.target.closest&&e.target.closest("[data-action]");if(!b)return;
+  const id=b.dataset.id;
+  if(b.dataset.action==="theme")toggleTheme();
+  else if(b.dataset.action==="refresh")load();
+  else if(b.dataset.action==="diff")runDiff();
+  else if(b.dataset.action==="run-view")runView(id);
+  else if(b.dataset.action==="approve")decide(id,true);
+  else if(b.dataset.action==="deny")decide(id,false);
+  else if(b.dataset.action==="show")show(id);
+  else if(b.dataset.action==="fork")fork(id);
+});
+$("search").addEventListener("input",load);
+$("status-filter").addEventListener("change",load);
 load().catch(e=>{$("status").textContent="error: "+e.message});
 </script></body></html>`;
 }

@@ -1,6 +1,26 @@
 # Changelog
 
 ## [Unreleased]
+- Console inline-handler hardening (security): the local web console
+  (`src/server.ts`) no longer emits any inline event handlers. Ledger-
+  controllable identifiers — saved-view names, approval ids, runIds —
+  were previously interpolated into `onclick="fn('...')"` JS-string
+  contexts (view names only HTML-escaped, approval ids/runIds not
+  escaped at all), so a crafted identifier containing a quote could
+  break out of the handler and execute arbitrary JS in the console
+  page (stored XSS against whoever opens the local console). All
+  controls (theme, refresh, search, status filter, diff, run-view,
+  approve/deny, timeline, fork) now use `addEventListener` / one
+  delegated click handler, with identifiers carried only in
+  HTML-escaped `data-id` attributes and read back via `dataset`;
+  `esc()` now also escapes single quotes, so it is safe in either
+  attribute quoting (badge `class` attributes included), and
+  `decide`/`fork`/`show` URL-encode the identifier like the other
+  calls already did. UI structure, styling and behaviour are
+  unchanged. Regression tests run the emitted script against a stub
+  DOM with crafted identifiers (quotes, `<script>`, backticks, `${}`,
+  newlines) and assert escaped rendering, delegation and URL
+  encoding; not verified in a real browser. Tests 137 → 140.
 - Console stats/doctor surface (0.7 direction, third item): the local
   web console gains read-only `GET /api/stats?since=ISO&until=ISO` and
   `GET /api/doctor` endpoints (`src/server.ts`) plus a Store health &

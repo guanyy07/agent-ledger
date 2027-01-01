@@ -211,6 +211,14 @@
       context, so stored XSS via a crafted tool name or error message
       cannot execute; a failed panel load shows the error rather than
       blank or fabricated numbers
+- [x] Console inline-handler hardening: no inline handlers anywhere in
+      the console; clicks are delegated (`addEventListener`) and
+      ledger-controllable identifiers (view names, approval ids,
+      runIds) travel only in HTML-escaped `data-id` attributes read
+      back via `dataset`, instead of `onclick="fn('...')"` JS-string
+      contexts a crafted identifier could break out of (stored XSS).
+      `esc()` also escapes single quotes (safe in either attribute
+      quoting); decide/fork/show URL-encode identifiers
 
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /

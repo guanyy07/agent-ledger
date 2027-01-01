@@ -584,7 +584,10 @@ that is doctor's job.
 - **Secrets never land on disk.** Redaction happens before append, with
   stable `[REDACTED:<hash8>]` placeholders so different tokens still diff.
 - **Local-first means local.** The console binds `127.0.0.1`; nothing is
-  uploaded. Sharing is explicit: export a replay bundle.
+  uploaded. Sharing is explicit: export a replay bundle. Ledger strings
+  are HTML-escaped before rendering and the console uses no inline
+  event handlers (identifiers travel in escaped `data-id` attributes),
+  so a crafted run/view/approval id cannot inject script into the page.
 
 See [docs/architecture.md](docs/architecture.md),
 [docs/policy.md](docs/policy.md),
@@ -609,8 +612,8 @@ redaction profiles (fingerprinted; simulator/attestation know exactly
 what was hidden), whole-store doctor (read-only integrity check), aggregate stats
 (read-only, coverage-labelled), run comparison (read-only diff with run
 summaries, fork relationship and common prefix), console stats/doctor
-panel (read-only `/api/stats` + `/api/doctor`, escaped rendering),
-137 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+panel (read-only `/api/stats` + `/api/doctor`, escaped rendering, no
+inline handlers), 140 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

@@ -161,7 +161,11 @@ stats'. The console serves it read-only at
 stats panel; all data-derived strings are HTML-escaped before
 `innerHTML` (tool names and error messages are attacker-controllable
 ledger content), and a failed load shows the error rather than
-fabricated numbers.
+fabricated numbers. Console-wide, there are no inline event handlers:
+clicks are delegated via `addEventListener` and identifiers (view
+names, approval ids, runIds) travel only in escaped `data-id`
+attributes read back via `dataset`, never in a JS-string context a
+crafted identifier could break out of.
 
 ## Run comparison (0.7)
 
