@@ -136,6 +136,22 @@ the same report read-only at `GET /api/doctor` (root path passed to
 `doctor()`, nothing constructed or repaired; an unhealthy store is a
 200 report with `ok: false`).
 
+## Crash recovery (0.8)
+
+Append is two writes — event line, then meta rewrite — so a killed
+writer leaves meta lagging a verified log, or a torn final line.
+`LedgerStore.recover` (CLI `recover <runId> [--dry-run] [--json]`)
+repairs exactly those shapes under the append lock: the kept prefix
+must verify end-to-end and meta must be an exact prefix of it before
+anything is written; torn bytes are quarantined to
+`recovery-torn-tail.seq<N>.log` before truncation (quarantine →
+truncate → meta, so a crash mid-recovery is itself recoverable).
+Meta ahead of the log, mid-log corruption and broken chains are
+refused unchanged — recovery never rolls meta back over a truncation.
+Append guards the invariant from the other side: it reads only the
+log tail and fails closed when tail and meta disagree, instead of
+allocating a duplicate seq from stale meta and forking the chain.
+
 ## Aggregate stats (0.7)
 
 `src/stats.ts` is a read-only whole-store aggregate behind `stats

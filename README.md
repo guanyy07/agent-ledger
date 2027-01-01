@@ -102,6 +102,7 @@ agent-ledger attest verify-bundle <bundle.json> [attestation.json]
 agent-ledger trust add <publicKey.pem> [--label name] | list | remove <keyId> | revoke <keyId> [--reason text]
 agent-ledger redaction [--profile file]   # profile + fingerprint as JSON (default: built-in)
 agent-ledger doctor [--json] [--md]   # whole-store integrity check (read-only)
+agent-ledger recover <runId> [--dry-run] [--json]   # repair a crash-interrupted append
 agent-ledger stats [--json] [--md] [--since ISO] [--until ISO]   # aggregate stats (read-only)
 agent-ledger proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>
 agent-ledger serve [--port 4317]
@@ -497,6 +498,36 @@ report read-only at `GET /api/doctor` (an unhealthy store is a `200`
 report with `ok: false`, not an HTTP error; there is no repair
 endpoint) and shows the verdict plus findings by severity in its
 Store health & stats panel.
+
+## Crash recovery
+
+Append writes the event line first, then rewrites `meta.json` — so a
+writer killed mid-append leaves one of two shapes: **meta lag** (the
+log holds fully-chained events meta does not claim yet) or a **torn
+tail** (the final line is a partial write). **`agent-ledger recover
+<runId>`** repairs exactly those two shapes and refuses everything
+else unchanged: meta is advanced to the verified log head (status
+follows a `run.finished` in the recovered tail), and torn bytes are
+preserved byte-for-byte in a `recovery-torn-tail.seq<N>.log`
+quarantine file in the run directory before the log is truncated to
+the verified prefix — never silently dropped. The kept prefix must
+verify end-to-end (seq, runId, prevHash, hash) and meta must be an
+exact prefix of it before anything is written; mid-log corruption, a
+broken chain, or meta *ahead* of the log (truncation / hand-editing —
+recovery never rolls meta back, that would bless a truncation) are
+refused with exit 1. `--dry-run` reports the repair and writes
+nothing; `--json` for machines. Library: `store.recover(runId,
+{dryRun})` returning a `RecoveryReport`.
+
+Append itself now fails closed when meta and the log tail disagree:
+seq/prevHash are allocated from meta, so appending onto a
+crash-lagged log used to duplicate a seq and fork the hash chain
+permanently. The guard reads only the log tail (expanding backwards
+for large final events), so recording stays O(tail); it checks tail
+agreement, not the whole chain — full-chain proof remains `verify` /
+`doctor`, whose crash-shaped findings now point at `recover
+--dry-run` first. `verify` also now checks seq continuity and event
+runId, matching doctor.
 
 ## Aggregate stats
 

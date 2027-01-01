@@ -2,7 +2,7 @@ export { stats, statsToMarkdown, statsToText } from "./stats.js";
 export type { StatsReport, StatsOptions, ToolStats, ErrorGroup } from "./stats.js";
 export { doctor, doctorToMarkdown, doctorToText } from "./doctor.js";
 export type { DoctorReport, DoctorRunReport, DoctorIssue, DoctorSeverity, DoctorIndexReport, DoctorIndexStatus, DoctorViewsReport, DoctorOptions } from "./doctor.js";
-export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo, type ForkOptions } from "./store.js";
+export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo, type ForkOptions, type RecoveryReport, type RecoveryAction, type RecoveryActionKind } from "./store.js";
 export { replayMatrix, matrixToMarkdown } from "./matrix.js";
 export type { MatrixVariant, MatrixRow, ReplayMatrix } from "./matrix.js";
 export { captureGitSnapshot, compareGitSnapshot, verifyGitSnapshot, parseGitSnapshot, materializeGitSnapshot, captureFsSnapshot, compareFsSnapshot, verifyFsSnapshot, parseFsSnapshot } from "./snapshot.js";

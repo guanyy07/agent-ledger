@@ -53,6 +53,11 @@ Usage:
   agent-ledger list                      list runs
   agent-ledger show <runId>              timeline + verify + resume plan
   agent-ledger verify <runId>            verify the hash chain
+  agent-ledger recover <runId> [--dry-run] [--json]
+                     repair a crash-interrupted append: advance lagging
+                     meta to the verified log head, quarantine a torn
+                     final line (bytes preserved, never dropped);
+                     anything else is refused unchanged (exit 1)
   agent-ledger doctor [--json] [--md]    whole-store integrity check (read-only:
                      every run's chain/meta/redaction ref, unfinished runs,
                      stale locks, SQLite index freshness, views.json hashes,
@@ -363,6 +368,28 @@ async function main(argv: string[]): Promise<number> {
       const v = store.verify(args[0]);
       console.log(JSON.stringify(v));
       return v.ok ? 0 : 1;
+    }
+
+    case "recover": {
+      const usage = "usage: recover <runId> [--dry-run] [--json]";
+      const ids = positionals(args, []);
+      const unknown = args.filter((x) => x.startsWith("--") && x !== "--dry-run" && x !== "--json");
+      if (ids.length !== 1 || unknown.length) { console.error(usage); return 2; }
+      const report = store.recover(ids[0], { dryRun: args.includes("--dry-run") });
+      if (args.includes("--json")) {
+        console.log(JSON.stringify(report, null, 2));
+      } else if (!report.ok) {
+        console.error(`recover ${report.runId}: refused — ${report.reason}`);
+        console.error("nothing was changed");
+      } else if (report.actions.length === 0) {
+        console.log(`recover ${report.runId}: healthy (${report.events} events, meta and log agree) — nothing to do`);
+      } else {
+        console.log(`recover ${report.runId}: ${report.dryRun ? "would repair" : "repaired"} (${report.events} verified events kept)`);
+        for (const a of report.actions) console.log(`  ${a.kind}: ${a.detail}`);
+        if (report.quarantinePath) console.log(`  torn bytes preserved at ${report.quarantinePath}`);
+        if (report.dryRun) console.log("  dry run — nothing was written; re-run without --dry-run to apply");
+      }
+      return report.ok ? 0 : 1;
     }
 
     case "fork": {

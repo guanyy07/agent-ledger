@@ -173,6 +173,14 @@ function checkRun(
     `investigate before trusting this run; restore a known-good copy with ` +
     `\`${cliPrefix(root)}agent-ledger restore ${runId} --as <newRunId>\` (if archived) ` +
     `or \`${cliPrefix(root)}agent-ledger import <bundle.json> --as <newRunId>\` — doctor never rewrites history`;
+  // Crash-shaped damage (torn final line, meta lagging the log) has a
+  // dedicated repair path; recover refuses anything that is not exactly
+  // that shape, so pointing at its dry run first is safe.
+  const recoverHint =
+    `if this was a crash-interrupted append, ` +
+    `\`${cliPrefix(root)}agent-ledger recover ${runId} --dry-run\` shows the repair ` +
+    `(meta advance / torn-tail quarantine) and \`${cliPrefix(root)}agent-ledger recover ${runId}\` applies it; ` +
+    `recover refuses anything else unchanged — then: ${restoreHint}`;
 
   try {
     report.bytes = treeBytes(dir, issues);
@@ -284,7 +292,7 @@ function checkRun(
           add({ severity: "error", code: "events-corrupt", path: eventsPath,
             message: `run ${runId} events.jsonl line ${i + 1} is corrupt: ${err instanceof Error ? err.message : String(err)} ` +
               `(torn append or hand edit; lines after it cannot be trusted as a chain)`,
-            suggestion: restoreHint });
+            suggestion: recoverHint });
         }
       });
       if (!corrupt) events = parsed;
@@ -340,12 +348,12 @@ function checkRun(
           if (!chainBroken && typeof meta.headHash === "string" && meta.headHash !== prev) {
             add({ severity: "error", code: "meta-head-mismatch", path: metaPath,
               message: `run ${runId} meta.headHash does not match the log head (meta hand-edited, log truncated/extended, or a torn append)`,
-              suggestion: restoreHint });
+              suggestion: recoverHint });
           }
           if (Number.isInteger(meta.eventCount) && meta.eventCount !== events.length) {
             add({ severity: "error", code: "meta-count-mismatch", path: metaPath,
               message: `run ${runId} meta.eventCount is ${meta.eventCount} but the log has ${events.length} events`,
-              suggestion: restoreHint });
+              suggestion: recoverHint });
           }
           // meta <-> run.started redaction profile ref (same check verify runs).
           const redaction = checkRedactionConsistency(meta, events);
@@ -368,7 +376,7 @@ function checkRun(
           } else if (meta.status === "running" && lastFinished) {
             add({ severity: "error", code: "status-inconsistent", path: metaPath,
               message: `run ${runId} meta.status is "running" but the log already has run.finished at seq ${lastFinished.seq} (torn append or hand-edited meta)`,
-              suggestion: restoreHint });
+              suggestion: recoverHint });
           } else if (lastFinished && (meta.status === "finished" || meta.status === "failed")) {
             const ok = lastFinished.data?.ok !== false;
             if ((meta.status === "finished") !== ok) {

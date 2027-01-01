@@ -241,6 +241,18 @@
       non-charset nonces so a forged nonce cannot break out of the
       tag/header. Header/body tested, not browser-rendered
 
+## 0.8 — Crash recovery
+- [x] Interrupted-append recovery: `recover <runId> [--dry-run]
+      [--json]` + `store.recover()` repairs exactly the two crash
+      shapes append can leave (meta lagging a verified log; torn
+      final line, bytes quarantined to
+      `recovery-torn-tail.seq<N>.log` before truncation) and refuses
+      everything else unchanged — never rolls meta back over a
+      truncated log. Append fails closed when meta and the log tail
+      disagree instead of allocating a duplicate seq and forking
+      the chain; `verify` checks seq continuity + event runId;
+      doctor's crash-shaped findings point at `recover --dry-run`
+
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /
       `materializeGitSnapshot` check the recorded commit out into a

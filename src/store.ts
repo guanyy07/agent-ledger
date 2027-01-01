@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, sha256 } from "./hash.js";
@@ -55,6 +55,35 @@ export interface ForkOptions {
    *  fails closed — no fork, no checkout — when no snapshot was recorded
    *  at/before the fork point or the target is unusable. */
   materializeDir?: string;
+}
+
+export type RecoveryActionKind =
+  | "meta-advanced" | "torn-tail-quarantined" | "trailing-newline-added";
+
+export interface RecoveryAction {
+  kind: RecoveryActionKind;
+  detail: string;
+}
+
+/**
+ * Outcome of `LedgerStore.recover`. `ok: false` means recovery was
+ * refused and nothing was changed (`reason` says why); `ok: true` with
+ * `changed: false` means the run was already healthy. With `dryRun`,
+ * `actions` describes what *would* happen and nothing was written.
+ */
+export interface RecoveryReport {
+  runId: string;
+  ok: boolean;
+  dryRun: boolean;
+  changed: boolean;
+  actions: RecoveryAction[];
+  /** Events in the verified log prefix recovery kept. */
+  events: number;
+  metaBefore: { eventCount: number; headHash: string; status: string };
+  metaAfter?: { eventCount: number; headHash: string; status: string };
+  /** Where the torn tail bytes were preserved (never silently dropped). */
+  quarantinePath?: string;
+  reason?: string;
 }
 
 export interface StoreOptions {
@@ -210,8 +239,61 @@ export class LedgerStore {
     return this.withRunLock(runId, () => this.appendLocked(runId, kind, data, tool));
   }
 
+  /**
+   * Fail closed when meta and the log tail disagree. Append allocates
+   * seq/prevHash from meta, so appending onto a log that is ahead of
+   * meta (writer crashed after the event line landed, before the meta
+   * rewrite) would duplicate a seq and fork the hash chain permanently.
+   * Only the tail is read (expanding backwards), so append stays O(tail),
+   * not O(run). `recover()` is the explicit repair path.
+   */
+  private assertLogTailMatchesMeta(runId: string, meta: RunMeta): void {
+    const path = join(this.runDir(runId), "events.jsonl");
+    const diverge = (why: string): Error => new Error(
+      `run ${runId}: meta and event log diverge (${why}); refusing to append ` +
+      `(it would fork the hash chain) — run \`agent-ledger recover ${runId}\` ` +
+      `(or \`recover ${runId} --dry-run\` to inspect first)`);
+    if (!existsSync(path)) throw diverge("events.jsonl is missing");
+    const size = statSync(path).size;
+    if (size === 0) {
+      if (meta.eventCount !== 0 || meta.headHash !== "genesis") {
+        throw diverge(`log is empty but meta claims ${meta.eventCount} events`);
+      }
+      return;
+    }
+    const fd = openSync(path, "r");
+    try {
+      // Read backwards in expanding chunks until the last line is whole.
+      let chunk = 65_536;
+      let tail = "";
+      for (;;) {
+        const start = Math.max(0, size - chunk);
+        const buf = Buffer.alloc(size - start);
+        readSync(fd, buf, 0, buf.length, start);
+        tail = buf.toString("utf8");
+        // Whole last line captured once a newline precedes it (or at BOF).
+        if (start === 0 || tail.slice(0, -1).includes("\n")) break;
+        chunk *= 4;
+      }
+      if (!tail.endsWith("\n")) {
+        throw diverge("log does not end with a newline (torn append?)");
+      }
+      const lines = tail.split("\n").filter((l) => l.trim().length > 0);
+      const lastLine = lines[lines.length - 1];
+      let last: LedgerEvent;
+      try { last = JSON.parse(lastLine) as LedgerEvent; }
+      catch { throw diverge("last log line is not valid JSON (torn append?)"); }
+      if (last.runId !== runId || last.seq !== meta.eventCount - 1 || last.hash !== meta.headHash) {
+        throw diverge(
+          `log tail is seq ${JSON.stringify(last.seq)} hash ${String(last.hash).slice(0, 12)}… ` +
+          `but meta claims ${meta.eventCount} events head ${meta.headHash.slice(0, 12)}…`);
+      }
+    } finally { closeSync(fd); }
+  }
+
   private appendLocked(runId: string, kind: EventKind, data: Record<string, unknown> = {}, tool?: string): LedgerEvent {
     const meta = this.readMeta(runId);
+    this.assertLogTailMatchesMeta(runId, meta);
     const base: Omit<LedgerEvent, "hash"> = {
       seq: meta.eventCount,
       runId,
@@ -237,7 +319,9 @@ export class LedgerStore {
   verify(runId: string): { ok: boolean; events: number; badSeq?: number; reason?: string } {
     const events = this.readEvents(runId);
     let prev = "genesis";
-    for (const e of events) {
+    for (const [i, e] of events.entries()) {
+      if (e.seq !== i) return { ok: false, events: events.length, badSeq: e.seq, reason: `seq mismatch at position ${i} (reordered, duplicated or dropped events)` };
+      if (e.runId !== runId) return { ok: false, events: events.length, badSeq: e.seq, reason: "event runId does not match the run" };
       if (e.prevHash !== prev) return { ok: false, events: events.length, badSeq: e.seq, reason: "prevHash mismatch" };
       const { hash, ...rest } = e;
       if (eventHash(rest) !== hash) return { ok: false, events: events.length, badSeq: e.seq, reason: "hash mismatch (tampered or corrupted)" };
@@ -249,6 +333,193 @@ export class LedgerStore {
     const redaction = checkRedactionConsistency(meta, events);
     if (redaction.error) return { ok: false, events: events.length, reason: redaction.error };
     return { ok: true, events: events.length };
+  }
+
+  /**
+   * Repair the two crash shapes an interrupted append can leave, and
+   * nothing else. Append writes the event line first, then rewrites
+   * meta, so a crash in between leaves either:
+   *
+   *  1. meta lag — the log holds fully-chained events meta does not
+   *     claim yet. Recovery advances meta to the verified log head
+   *     (status follows a `run.finished` in the recovered tail).
+   *  2. torn tail — the final line is a partial write (unparseable,
+   *     no trailing newline). Recovery preserves those bytes in a
+   *     `recovery-torn-tail.seq<N>.log` quarantine file in the run
+   *     directory, then truncates the log to the verified prefix.
+   *     (A missing trailing newline on an otherwise valid final event
+   *     is likewise restored, so the next append cannot glue onto it.)
+   *
+   * Everything else is refused with nothing changed: mid-log
+   * corruption, a broken hash chain, meta ahead of the log (log
+   * truncated or meta hand-edited — recovery never rolls meta back,
+   * that would bless a truncation), meta pointing at a different
+   * chain, or a redaction-profile inconsistency. The kept prefix must
+   * verify end-to-end (seq, runId, prevHash, hash) and meta must be
+   * an exact prefix of it before anything is written. Runs under the
+   * per-run append lock; `dryRun` writes nothing at all.
+   */
+  recover(runId: string, opts: { dryRun?: boolean } = {}): RecoveryReport {
+    const dryRun = opts.dryRun ?? false;
+    if (dryRun) {
+      // No lock (a dry run must not write, not even a lock file), but
+      // refuse to judge a run a live writer may be appending to.
+      const lockPath = join(this.runDir(runId), ".append.lock");
+      if (existsSync(lockPath)
+        && Date.now() - statSync(lockPath).mtimeMs <= this.lockStaleMs) {
+        const meta = this.readMeta(runId);
+        return {
+          runId, ok: false, dryRun, changed: false, actions: [], events: 0,
+          metaBefore: { eventCount: meta.eventCount, headHash: meta.headHash, status: meta.status },
+          reason: "an append lock is held (a writer may be active); re-run once it finishes or goes stale",
+        };
+      }
+      return this.recoverLocked(runId, true);
+    }
+    return this.withRunLock(runId, () => this.recoverLocked(runId, false));
+  }
+
+  private recoverLocked(runId: string, dryRun: boolean): RecoveryReport {
+    const meta = this.readMeta(runId);
+    const metaBefore = { eventCount: meta.eventCount, headHash: meta.headHash, status: meta.status };
+    const refuse = (reason: string, events = 0): RecoveryReport => ({
+      runId, ok: false, dryRun, changed: false, actions: [], events, metaBefore, reason,
+    });
+    const eventsPath = join(this.runDir(runId), "events.jsonl");
+    if (!existsSync(eventsPath)) return refuse("events.jsonl is missing — history is gone, restore from a bundle/archive instead");
+    const raw = readFileSync(eventsPath);
+
+    // Split into newline-terminated lines plus a possible final segment.
+    const segments: { start: number; end: number; text: string }[] = [];
+    let segStart = 0;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === 0x0a) {
+        segments.push({ start: segStart, end: i + 1, text: raw.subarray(segStart, i).toString("utf8") });
+        segStart = i + 1;
+      }
+    }
+    const tailSegment = segStart < raw.length
+      ? { start: segStart, end: raw.length, text: raw.subarray(segStart).toString("utf8") }
+      : undefined;
+
+    const events: LedgerEvent[] = [];
+    for (const [i, seg] of segments.entries()) {
+      if (seg.text.trim().length === 0) continue;
+      let value: unknown;
+      try { value = JSON.parse(seg.text); }
+      catch {
+        return refuse(`events.jsonl line ${i + 1} is corrupt and is not the final line — ` +
+          `not a torn append; refusing to rewrite history (restore from a bundle/archive)`, events.length);
+      }
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return refuse(`events.jsonl line ${i + 1} is not an event object — refusing to rewrite history`, events.length);
+      }
+      events.push(value as LedgerEvent);
+    }
+
+    let tornTail: Buffer | undefined;
+    let missingNewline = false;
+    if (tailSegment && tailSegment.text.trim().length > 0) {
+      let value: unknown;
+      try { value = JSON.parse(tailSegment.text); } catch { value = undefined; }
+      if (value === undefined) {
+        tornTail = raw.subarray(tailSegment.start);
+      } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+        events.push(value as LedgerEvent);
+        missingNewline = true;
+      } else {
+        return refuse("final log line parses but is not an event object — not a torn append; refusing", events.length);
+      }
+    } else if (tailSegment) {
+      // Whitespace-only tail (e.g. a lone "\r"): not crash-shaped.
+      return refuse("log ends with a whitespace-only fragment — not a torn append; refusing", events.length);
+    }
+
+    // The kept prefix must be a fully verified chain.
+    let prev = "genesis";
+    for (const [i, e] of events.entries()) {
+      if (e.seq !== i) return refuse(`event at position ${i} has seq ${JSON.stringify(e.seq)} (reordered, duplicated or dropped events) — refusing`, events.length);
+      if (e.runId !== runId) return refuse(`event seq ${e.seq} carries runId ${JSON.stringify(e.runId)} — refusing`, events.length);
+      if (e.prevHash !== prev) return refuse(`hash chain breaks at seq ${e.seq}: prevHash mismatch — refusing`, events.length);
+      const { hash, ...rest } = e;
+      if (typeof hash !== "string" || eventHash(rest) !== hash) {
+        return refuse(`event seq ${e.seq} hash mismatch (tampered or corrupted) — refusing`, events.length);
+      }
+      prev = hash;
+    }
+
+    // Meta must be an exact prefix of the verified log: lag is the
+    // crash shape; ahead/divergent means truncation or hand-editing.
+    if (!Number.isInteger(meta.eventCount) || meta.eventCount < 0) {
+      return refuse(`meta.eventCount is ${JSON.stringify(meta.eventCount)} — refusing`, events.length);
+    }
+    if (meta.eventCount > events.length) {
+      return refuse(`meta claims ${meta.eventCount} events but the verified log has ${events.length} ` +
+        `(log truncated or meta hand-edited) — recovery never rolls meta back; restore from a bundle/archive`, events.length);
+    }
+    const prefixHead = meta.eventCount === 0 ? "genesis" : events[meta.eventCount - 1].hash;
+    if (meta.headHash !== prefixHead) {
+      return refuse(`meta.headHash does not match the log at seq ${meta.eventCount - 1} ` +
+        `(meta points at a different chain) — refusing`, events.length);
+    }
+    const redaction = checkRedactionConsistency(meta, events);
+    if (redaction.error) return refuse(redaction.error, events.length);
+
+    const actions: RecoveryAction[] = [];
+    const lag = events.length - meta.eventCount;
+    if (tornTail) {
+      actions.push({ kind: "torn-tail-quarantined",
+        detail: `${tornTail.length} torn byte(s) after seq ${events.length - 1} preserved to a quarantine file, log truncated to the verified prefix` });
+    }
+    if (missingNewline) {
+      actions.push({ kind: "trailing-newline-added",
+        detail: `final event seq ${events.length - 1} had no trailing newline; restored so the next append cannot glue onto it` });
+    }
+    let status = meta.status;
+    if (lag > 0) {
+      const tailFinished = events.slice(meta.eventCount)
+        .filter((e) => e.kind === "run.finished").at(-1);
+      if (tailFinished) status = tailFinished.data?.ok === false ? "failed" : "finished";
+      actions.push({ kind: "meta-advanced",
+        detail: `meta advanced ${meta.eventCount} → ${events.length} events (crash after the event line landed, before the meta rewrite)` +
+          (status !== meta.status ? `; status ${meta.status} → ${status} from the recovered run.finished` : "") });
+    }
+
+    const metaAfter = { eventCount: events.length, headHash: prev, status };
+    if (actions.length === 0) {
+      return { runId, ok: true, dryRun, changed: false, actions, events: events.length, metaBefore, metaAfter };
+    }
+    if (dryRun) {
+      return { runId, ok: true, dryRun, changed: false, actions, events: events.length, metaBefore, metaAfter };
+    }
+
+    // Apply in crash-safe order: quarantine first, then truncate the
+    // torn bytes, then advance meta. A crash between steps leaves a
+    // state the next recover() can still finish.
+    let quarantinePath: string | undefined;
+    if (tornTail) {
+      const base = join(this.runDir(runId), `recovery-torn-tail.seq${events.length}.log`);
+      quarantinePath = base;
+      for (let n = 2; existsSync(quarantinePath); n++) quarantinePath = `${base}.${n}`;
+      writeFileSync(quarantinePath, tornTail, { flag: "wx" });
+      const fd = openSync(eventsPath, "r+");
+      try { ftruncateSync(fd, tailSegment!.start); } finally { closeSync(fd); }
+    }
+    if (missingNewline) appendFileSync(eventsPath, "\n");
+    if (lag > 0) {
+      this.writeMeta({
+        ...meta, eventCount: events.length, headHash: prev, status,
+        updatedAt: events[events.length - 1].ts ?? meta.updatedAt,
+      });
+    }
+    const check = this.verify(runId);
+    if (!check.ok) {
+      return { runId, ok: false, dryRun, changed: true, actions, events: events.length,
+        metaBefore, metaAfter, quarantinePath,
+        reason: `recovery applied but post-recovery verification failed: ${check.reason}` };
+    }
+    return { runId, ok: true, dryRun, changed: true, actions, events: events.length,
+      metaBefore, metaAfter, quarantinePath };
   }
 
   /**

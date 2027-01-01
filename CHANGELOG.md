@@ -1,6 +1,36 @@
 # Changelog
 
 ## [Unreleased]
+- Crash recovery for interrupted appends: `agent-ledger recover
+  <runId> [--dry-run] [--json]` + `store.recover(runId, {dryRun})`
+  (`RecoveryReport` exported from the package root). Append writes
+  the event line before rewriting meta, so a killed writer leaves
+  meta lag (fully-chained events meta does not claim) or a torn
+  final line; previously doctor could only suggest restoring a
+  backup, and worse, the next append allocated seq/prevHash from the
+  stale meta, duplicating a seq and forking the hash chain
+  permanently (reproduced: seqs 0,1,1). Recover repairs exactly the
+  two crash shapes — meta advanced to the verified log head (status
+  follows a recovered `run.finished`), torn bytes preserved
+  byte-for-byte in `recovery-torn-tail.seq<N>.log` before truncating
+  to the verified prefix, missing trailing newline restored — under
+  the append lock, in crash-safe order (quarantine → truncate →
+  meta), with post-recovery verification. The kept prefix must
+  verify end-to-end and meta must be an exact prefix of it;
+  mid-log corruption, broken chains, meta ahead of the log
+  (recovery never rolls meta back) and other non-crash damage are
+  refused with nothing changed (CLI exit 1; usage errors exit 2;
+  `--dry-run` writes nothing, not even a lock file, and refuses to
+  judge a run with a fresh append lock). Append now fails closed
+  when meta and the log tail disagree, pointing at `recover`; the
+  guard reads only the tail (expanding backwards past 64KB final
+  events), so it checks tail agreement, not the whole chain.
+  `verify` now also checks seq continuity and event runId (doctor
+  already did). Doctor's crash-shaped findings (meta head/count
+  mismatch, corrupt line, running-vs-finished) suggest
+  `recover --dry-run` before restore. Crash shapes are simulated
+  by rewinding meta / appending partial lines in tests, not by
+  killing a live writer mid-write. Tests 152 → 162.
 - OTLP/JSON trace export (0.7 direction): `agent-ledger export <runId>
   <file> --format otlp` + `exportOtlpTrace(store, runId)` /
   `runToOtlpTrace(meta, events)` library API (`src/otlp.ts`, new
