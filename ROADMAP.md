@@ -138,6 +138,31 @@
       an executable fix command for the operator. Empty/missing store
       is healthy and is not created by checking it
 
+## 0.7 — Insight
+- [x] Aggregate stats: `stats [--json] [--md] [--since ISO] [--until ISO]`
+      + `stats(root, opts)`/`statsToText`/`statsToMarkdown` library API
+      (`src/stats.ts`, `./stats` subpath). Read-only like doctor — never
+      constructs `LedgerStore`/`LedgerIndex`, never creates or modifies
+      the store, one bad run never stops the scan. Only recorded fields
+      are aggregated (meta status/createdAt, event kind/ts/tool,
+      tool-result failure shapes, `llm.request` model, `llm.response`
+      error/status, `run.finished` ok); there is no normalised
+      token/cost field in ledger events, so none is reported
+      (`coverage.notRecorded`). Runs total/by status, duration
+      distribution (first `run.started` — `fork.created` for forks — to
+      last `run.finished`; min/median/mean/p95/max + buckets, with
+      coverage counts by exclusion reason), events by kind, per-tool
+      calls/results/failures/denied with failure rate over recorded
+      results (null when none), `llm.request` by model, error-event
+      ranking grouped by (kind, tool, recorded message — missing
+      messages stay null). `--since`/`--until` bound `meta.createdAt`
+      inclusive (same basis as run queries) over whole runs; runs with
+      unparseable `createdAt` are excluded-and-counted under a window.
+      Unreadable runs (corrupt/missing meta or events) are excluded
+      from every aggregate and counted with reasons — never
+      half-counted; empty/missing store reports zeros without being
+      created. Stats does not verify hash chains (doctor does)
+
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /
       `materializeGitSnapshot` check the recorded commit out into a

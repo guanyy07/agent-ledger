@@ -1,3 +1,5 @@
+export { stats, statsToMarkdown, statsToText } from "./stats.js";
+export type { StatsReport, StatsOptions, ToolStats, ErrorGroup } from "./stats.js";
 export { doctor, doctorToMarkdown, doctorToText } from "./doctor.js";
 export type { DoctorReport, DoctorRunReport, DoctorIssue, DoctorSeverity, DoctorIndexReport, DoctorIndexStatus, DoctorViewsReport, DoctorOptions } from "./doctor.js";
 export { LedgerStore, newRunId, eventHash, type StoreOptions, type ArchiveInfo, type ForkOptions } from "./store.js";

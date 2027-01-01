@@ -132,3 +132,24 @@ graded error (tampering/corruption, exit 1) / warning (unfinished run,
 stale lock, stale index) / info (absent optional pieces), each with an
 executable fix command. Doctor repairs and deletes nothing — the
 operator runs the suggested command, or doesn't.
+
+## Aggregate stats (0.7)
+
+`src/stats.ts` is a read-only whole-store aggregate behind `stats
+[--json] [--md] [--since ISO] [--until ISO]` and the `stats(root, opts)`
+library function, following doctor's construction discipline: neither
+`LedgerStore` nor `LedgerIndex` is constructed, the CLI dispatches
+`stats` before store construction, and a missing store reports zeros
+without being created. It aggregates only recorded fields (meta
+status/createdAt, event kind/ts/tool, tool-result failure shapes,
+`llm.request` model, `llm.response` error/status, `run.finished` ok) —
+ledger events carry no normalised token/cost field, so none is
+reported (`coverage.notRecorded`). Every partial denominator is
+coverage-labelled: duration (first `run.started`, `fork.created` for
+forks, to last `run.finished`) counts exclusions by reason, per-tool
+failure rate divides by recorded `tool.result` events (`null` when
+none), and unreadable runs are excluded from all aggregates and listed
+with reasons rather than half-counted. The window bounds
+`meta.createdAt` inclusively, as run queries do. Stats deliberately
+does not verify hash chains; integrity is doctor's job, aggregation is
+stats'.

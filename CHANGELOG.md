@@ -1,6 +1,46 @@
 # Changelog
 
 ## [Unreleased]
+- Aggregate stats (0.7 direction, first item): `agent-ledger stats
+  [--json] [--md] [--since ISO] [--until ISO]` + `stats(root, opts)` /
+  `statsToText` / `statsToMarkdown` library API (`src/stats.ts`,
+  `./stats` subpath export). Read-only by construction like doctor —
+  never constructs `LedgerStore`/`LedgerIndex`, creates/modifies
+  nothing (the CLI handles `stats` before store construction, so a
+  missing store reports zeros without being created), and one bad run
+  never stops the scan. Only recorded fields are aggregated: meta
+  status/createdAt, event kind/ts/tool, tool-result failure shapes
+  (`data.denied` / `data.result.isError` / `data.result.error`, the
+  oracle definition), `llm.request` `data.model`, `llm.response`
+  `data.error`/`data.status`, `run.finished` `data.ok`. Ledger events
+  carry no normalised token-usage or cost field, so stats reports
+  neither (`coverage.notRecorded`) rather than parsing provider
+  payloads or inventing numbers. Report: runs total/by status (unknown
+  statuses bucketed, coverage counted), duration distribution from
+  first `run.started` (`fork.created` for forks — the copied prefix
+  start is the parent's) to last `run.finished` (min/median/mean/p95
+  nearest-rank/max + fixed buckets; runs missing a start/finish, with
+  unparseable timestamps, or finishing before starting are excluded
+  and counted by reason, with a coverage ratio), events by kind with
+  shares, per-tool calls/results/failures/denied with failure rate =
+  failures / recorded `tool.result` events (`null` when a tool has no
+  results; tool events without a recorded tool name counted in
+  coverage, not attributed), `llm.request` by model with
+  with/without-model coverage, and an error ranking (failed
+  `tool.result`, `llm.response` with recorded error or HTTP status
+  >= 400, `run.finished` ok=false; policy denials are decisions, not
+  errors) grouped by (kind, tool, recorded message — a missing message
+  stays `null`, HTTP failures without a message are labelled by their
+  recorded status), top 10 by default (`topErrors` 1..100 in the
+  library). `--since`/`--until` bound `meta.createdAt` inclusive (same
+  basis as run queries) over whole included runs; under a window, runs
+  with unparseable `createdAt` are excluded and counted, never
+  guessed. Unreadable runs (missing/corrupt meta, missing/corrupt
+  events) are excluded from every aggregate and listed with reasons;
+  included + window-excluded + unknown-date + unreadable accounts for
+  every run directory scanned. Stats does not verify hash chains
+  (doctor does); CLI exits 0 with unreadable runs labelled, 2 on usage
+  errors. Tests 119 → 127.
 - Whole-store doctor (0.6 direction, first item): `agent-ledger doctor
   [--json] [--md]` + `doctor(root)` / `doctorToText` / `doctorToMarkdown`
   library API (`src/doctor.ts`, `./doctor` subpath export). Read-only by

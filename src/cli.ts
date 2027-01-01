@@ -27,6 +27,7 @@ import {
 import { simulatePolicy, simulationToMarkdown, type SimulationSelection } from "./simulate.js";
 import { captureFsSnapshot, captureGitSnapshot } from "./snapshot.js";
 import { serveConsole } from "./server.js";
+import { stats, statsToMarkdown, statsToText } from "./stats.js";
 import { IndexVerificationError, LedgerIndex, type QueryResult } from "./sqlite-index.js";
 import { LedgerStore } from "./store.js";
 import type { EventKind, Policy, ReplayBundle, RunStatus } from "./types.js";
@@ -53,6 +54,12 @@ Usage:
                      every run's chain/meta/redaction ref, unfinished runs,
                      stale locks, SQLite index freshness, views.json hashes,
                      disk usage; exit 1 on corruption, warnings exit 0)
+  agent-ledger stats [--json] [--md] [--since ISO] [--until ISO]
+                     aggregate stats over the whole store (read-only:
+                     runs by status, duration distribution with coverage,
+                     events by kind, per-tool failure rates, error ranking;
+                     --since/--until bound meta.createdAt inclusive;
+                     unreadable runs are counted and excluded, exit 0)
   agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapshot] [--materialize DIR]
   agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR]  record checkpoint (+ git/fs snapshot)
   agent-ledger snapshot [DIR] [--fs]     print git snapshot as JSON (--fs: filesystem tree hash)
@@ -192,6 +199,30 @@ async function main(argv: string[]): Promise<number> {
     console.log(args.includes("--json") ? JSON.stringify(report, null, 2)
       : args.includes("--md") ? doctorToMarkdown(report) : doctorToText(report));
     return report.ok ? 0 : 1;
+  }
+  // stats is likewise read-only and must not create the store it reads.
+  if (cmd === "stats") {
+    const valueFlags = ["--since", "--until"];
+    const unknown = args.filter((x, i) =>
+      x !== "--json" && x !== "--md" && !valueFlags.includes(x)
+      && !valueFlags.includes(args[i - 1]));
+    const missingValue = valueFlags.some((f) => {
+      const i = args.indexOf(f);
+      return i >= 0 && (args[i + 1] === undefined || args[i + 1].startsWith("--"));
+    });
+    if (unknown.length || missingValue || (args.includes("--json") && args.includes("--md"))) {
+      console.error("usage: stats [--json] [--md] [--since ISO] [--until ISO]");
+      return 2;
+    }
+    try {
+      const report = stats(undefined, { since: flag(args, "--since"), until: flag(args, "--until") });
+      console.log(args.includes("--json") ? JSON.stringify(report, null, 2)
+        : args.includes("--md") ? statsToMarkdown(report) : statsToText(report));
+      return 0;
+    } catch (err) {
+      console.error(`stats: ${err instanceof Error ? err.message : String(err)}`);
+      return 2;
+    }
   }
   const store = new LedgerStore();
 

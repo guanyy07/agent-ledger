@@ -92,6 +92,10 @@
     "./doctor": {
       "import": "./dist/src/doctor.js",
       "types": "./dist/src/doctor.d.ts"
+    },
+    "./stats": {
+      "import": "./dist/src/stats.js",
+      "types": "./dist/src/stats.d.ts"
     }
   },
   "files": [

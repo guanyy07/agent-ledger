@@ -100,6 +100,7 @@ agent-ledger attest verify-bundle <bundle.json> [attestation.json]
 agent-ledger trust add <publicKey.pem> [--label name] | list | remove <keyId> | revoke <keyId> [--reason text]
 agent-ledger redaction [--profile file]   # profile + fingerprint as JSON (default: built-in)
 agent-ledger doctor [--json] [--md]   # whole-store integrity check (read-only)
+agent-ledger stats [--json] [--md] [--since ISO] [--until ISO]   # aggregate stats (read-only)
 agent-ledger proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>
 agent-ledger serve [--port 4317]
 ```
@@ -491,6 +492,34 @@ subpath). Honest boundary: doctor proves internal consistency; a chain
 rewritten *and* re-meta'd consistently is only caught by an external
 anchor — that is what attestation is for.
 
+## Aggregate stats
+
+**`agent-ledger stats`** aggregates the whole store, read-only like
+doctor (it never constructs the store or index, so reading a missing
+store does not create it, and one bad run never stops the scan):
+runs by status, duration distribution (first `run.started` —
+`fork.created` for forks — to last `run.finished`; min/median/mean/
+p95/max plus buckets), events by kind, per-tool calls/results/
+failures/denied with a failure rate over *recorded results* (`null`
+when a tool has none — unknown, not 0%), `llm.request` counts by
+recorded model, and an error ranking grouped by (kind, tool, recorded
+message). `--since`/`--until` bound `meta.createdAt` inclusively over
+whole runs; `--json` for machines, `--md` for PRs/incident notes.
+
+Only fields the ledger actually records are aggregated, and every
+partial denominator carries explicit coverage: runs without both a
+start and a finish timestamp are excluded from the duration
+distribution and counted by reason, tool events without a recorded
+tool name are not attributed to an invented tool, and unreadable runs
+(corrupt/missing meta or events) are excluded from every aggregate
+and counted with reasons — never half-counted. There is no normalised
+token-usage or cost field in ledger events (provider payloads nested
+in `data.body` are not parsed), so stats reports neither instead of
+inventing numbers (`coverage.notRecorded`). Library: `stats(root,
+{since, until})` / `statsToText` / `statsToMarkdown` (also the
+`agent-ledger/stats` subpath). Stats does not verify hash chains —
+that is doctor's job.
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -532,8 +561,9 @@ run oracle & auto-bisect (good|bad|indeterminate invariants, first-bad
 prefix by binary search), structured query & saved views over the SQLite
 index (feeding simulator traffic selection and the console), versioned
 redaction profiles (fingerprinted; simulator/attestation know exactly
-what was hidden), whole-store doctor (read-only integrity check),
-119 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+what was hidden), whole-store doctor (read-only integrity check), aggregate stats
+(read-only, coverage-labelled),
+127 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)
