@@ -153,3 +153,31 @@ with reasons rather than half-counted. The window bounds
 `meta.createdAt` inclusively, as run queries do. Stats deliberately
 does not verify hash chains; integrity is doctor's job, aggregation is
 stats'.
+
+## Run comparison (0.7)
+
+`compareRuns(root, a, b)` in `src/diff.ts` extends the trajectory diff
+behind `diff <a> <b> [--json] [--md] [--text] [--policy file]
+[--fail-on ...]`, following doctor/stats' construction discipline: the
+CLI dispatches `diff` before store construction, neither `LedgerStore`
+nor `LedgerIndex` is constructed, and comparing runs in a missing store
+reports `run not found` without creating anything. The report extends
+`RunDiff` — `identical`/`firstFork`/`entries`/`summary`/`signals` stay
+top-level, so the JSON output (still the default) is a superset of the
+old diff object — and adds per-run summaries (meta name/status/labels,
+event/observable counts, duration, tool/LLM/error counts, coverage),
+candidate-minus-baseline deltas, per-kind/tool/model comparisons, label
+changes, the recorded fork relationship (direct `parentRunId` only;
+deeper ancestry is not inferred), and the common prefix: leading events
+with equal kind/tool/canonical data, ts/hash/runId excluded so a fork's
+re-chained copied prefix still matches its parent. Alignment remains
+the LCS over observable events; non-observable events are counted per
+kind, not aligned. Duration runs from `run.started` (`fork.created`
+for forks) to the last `run.finished` after it, so an unfinished fork
+does not inherit its parent's finish from the copied prefix; unusable
+durations are `null` with a named reason. A missing or corrupt named
+run is an error (exit 2), never a half-report; meta/log disagreement
+that still allows a faithful comparison is surfaced as warnings.
+Comparison does not verify hash chains — integrity is doctor's job —
+and reports no token/cost figures, as no normalised field records
+them (`coverage.notRecorded`).

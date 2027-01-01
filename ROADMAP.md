@@ -162,6 +162,37 @@
       from every aggregate and counted with reasons — never
       half-counted; empty/missing store reports zeros without being
       created. Stats does not verify hash chains (doctor does)
+- [x] Run comparison: `diff <a> <b> [--json] [--md] [--text]
+      [--policy file] [--fail-on fatal|warn|any|never]` +
+      `compareRuns(root, a, b, opts)`/`comparisonToText`/
+      `comparisonToMarkdown` library API (`src/diff.ts`, existing
+      `./diff` subpath). The 0.1 trajectory diff (LCS alignment over
+      observable events, first fork point, drift classes) gains a
+      run-level layer, read-only like doctor/stats — the CLI dispatches
+      `diff` before store construction, so comparing runs in a missing
+      store reports `run not found` without creating it. The report
+      extends `RunDiff` (identical/firstFork/entries/summary/signals
+      stay top-level; JSON remains the default and is a superset of
+      the old output) and adds per-run summaries (meta
+      name/status/labels, event/observable counts, duration, tool/LLM/
+      error counts with coverage), candidate-minus-baseline deltas,
+      per-kind/tool/model comparisons, label changes, the recorded
+      fork relationship (same run / direct fork either way with
+      `forkedAtSeq` / siblings / none recorded — deeper ancestry is
+      not inferred), and the common prefix (leading events with equal
+      kind/tool/canonical data, ts/hash/runId excluded so a fork's
+      re-chained copied prefix matches its parent, ending where
+      `fork.created` meets the parent's next event). Only recorded
+      fields are compared; no token/cost (`coverage.notRecorded`).
+      Duration is first `run.started` (`fork.created` for forks) to
+      the last `run.finished` after it — an unfinished fork does not
+      inherit its parent's finish from the copied prefix — and is
+      `null` with a named reason when unusable. A missing/corrupt
+      named run is an error (exit 2), never a half-report; meta/log
+      disagreement (runId/eventCount, unknown status, foreign-runId
+      events, invalid ts, unnamed tools, model-less llm.requests) is
+      surfaced as warnings. Comparison does not verify hash chains
+      (doctor does)
 
 ## Later
 - [x] Fork worktree materialisation: `fork --materialize DIR` /

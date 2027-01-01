@@ -9,7 +9,9 @@ import {
   type AttestationResult,
 } from "./attest.js";
 import { bisectRuns } from "./bisect.js";
-import { diffRuns, diffToMarkdown } from "./diff.js";
+import {
+  compareRuns, comparisonToMarkdown, comparisonToText, diffRuns, diffToMarkdown,
+} from "./diff.js";
 import { doctor, doctorToMarkdown, doctorToText } from "./doctor.js";
 import { DEFAULT_POLICY, evaluatePolicy, parsePolicy } from "./policy.js";
 import { autoBisectOracle, evaluateOracle, oracleBisectToMarkdown, oracleToMarkdown, parseOracleSpec } from "./oracle.js";
@@ -65,7 +67,13 @@ Usage:
   agent-ledger snapshot [DIR] [--fs]     print git snapshot as JSON (--fs: filesystem tree hash)
   agent-ledger matrix <baseline> <label=runId|runId...> [--md] [--fail-on fatal|warn|any]
   agent-ledger resume <runId>            print the resume plan (JSON)
-  agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
+  agent-ledger diff <a> <b> [--json] [--md] [--text] [--policy file]
+                     [--fail-on fatal|warn|any|never]
+                     compare two recorded runs (read-only: run summaries,
+                     fork relationship, common prefix, per-kind/tool/model
+                     deltas + trajectory alignment; JSON by default, a
+                     superset of the old diff output; exit 1 when the
+                     --fail-on gate trips, default fatal)
   agent-ledger bisect <a> <b>            first drifting checkpoint (recorded runs)
   agent-ledger oracle check <runId> --spec file [--md]
                      judge a run good|bad|indeterminate against oracle invariants
@@ -224,6 +232,42 @@ async function main(argv: string[]): Promise<number> {
       return 2;
     }
   }
+  // diff is likewise read-only: comparing runs must not create the store.
+  if (cmd === "diff") {
+    const usage = "usage: diff <a> <b> [--json] [--md] [--text] [--policy file] [--fail-on fatal|warn|any|never]";
+    const formats = ["--json", "--md", "--text"].filter((f) => args.includes(f));
+    const failOn = flag(args, "--fail-on") ?? "fatal";
+    const ids = positionals(args, ["--fail-on", "--policy"]);
+    const unknown = args.filter((x, i) =>
+      x.startsWith("--") && !["--json", "--md", "--text", "--fail-on", "--policy"].includes(x)
+      && !["--fail-on", "--policy"].includes(args[i - 1]));
+    const missingValue = ["--fail-on", "--policy"].some((f) => {
+      const i = args.indexOf(f);
+      return i >= 0 && (args[i + 1] === undefined || args[i + 1].startsWith("--"));
+    });
+    if (ids.length !== 2 || formats.length > 1 || unknown.length || missingValue
+      || !["fatal", "warn", "any", "never"].includes(failOn)) {
+      console.error(usage);
+      return 2;
+    }
+    try {
+      const report = compareRuns(
+        process.env.AGENT_LEDGER_HOME ?? ".agent-ledger", ids[0], ids[1],
+        { policy: flag(args, "--policy") ? loadPolicy(args) : undefined });
+      // JSON is the historical default; the report is a superset of the
+      // old trajectory-diff object, so existing consumers keep working.
+      console.log(args.includes("--md") ? comparisonToMarkdown(report)
+        : args.includes("--text") ? comparisonToText(report)
+        : JSON.stringify(report, null, 2));
+      if (failOn === "fatal" && report.summary.fatal > 0) return 1;
+      if (failOn === "warn" && report.summary.fatal + report.summary.warn > 0) return 1;
+      if (failOn === "any" && !report.identical) return 1;
+      return 0;
+    } catch (err) {
+      console.error(`diff: ${err instanceof Error ? err.message : String(err)}`);
+      return 2;
+    }
+  }
   const store = new LedgerStore();
 
   switch (cmd) {
@@ -378,18 +422,6 @@ async function main(argv: string[]): Promise<number> {
     case "resume": {
       if (!args[0]) { console.error("usage: resume <runId>"); return 2; }
       console.log(JSON.stringify(resumePlan(store.readEvents(args[0])), null, 2));
-      return 0;
-    }
-
-    case "diff": {
-      const [a, b] = args.filter((x) => !x.startsWith("--") && x !== flag(args, "--fail-on"));
-      if (!a || !b) { console.error("usage: diff <a> <b> [--md] [--fail-on fatal|warn|any]"); return 2; }
-      const diff = diffRuns(store.readEvents(a), store.readEvents(b));
-      console.log(args.includes("--md") ? diffToMarkdown(diff) : JSON.stringify(diff, null, 2));
-      const failOn = flag(args, "--fail-on") ?? "fatal";
-      if (failOn === "fatal" && diff.summary.fatal > 0) return 1;
-      if (failOn === "warn" && diff.summary.fatal + diff.summary.warn > 0) return 1;
-      if (failOn === "any" && !diff.identical) return 1;
       return 0;
     }
 

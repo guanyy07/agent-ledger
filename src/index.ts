@@ -34,8 +34,15 @@ export type { OracleSpec, Invariant, InvariantType, InvariantResult, OracleRepor
 export type { BisectResult } from "./bisect.js";
 export { Recorder } from "./adapters.js";
 export type { Interceptor } from "./adapters.js";
-export { diffRuns, diffToMarkdown, align } from "./diff.js";
-export type { RunDiff, DiffEntry, DriftKind, Severity } from "./diff.js";
+export {
+  diffRuns, diffToMarkdown, align,
+  compareRuns, comparisonToMarkdown, comparisonToText,
+} from "./diff.js";
+export type {
+  RunDiff, DiffEntry, DriftKind, Severity,
+  CompareOptions, RunComparison, RunSummary, RunRelationshipKind,
+  CountComparison, ToolComparison, DurationUnavailableReason,
+} from "./diff.js";
 export { ReplayEngine, ReplayMissError, resumePlan, pairToolCalls } from "./replay.js";
 export type { ReplayMiss, ResumePlan, PairedToolCall, FanOutGroup, FanOutRequest, ToolPairing } from "./replay.js";
 export { McpProxy } from "./proxy.js";

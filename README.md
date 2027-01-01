@@ -82,7 +82,7 @@ agent-ledger fork <runId> [--at N] [--name X] [--git-dir DIR] [--require-snapsho
 agent-ledger checkpoint <runId> [--label X] [--git-dir DIR] [--fs-dir DIR] | snapshot [DIR] [--fs]
 agent-ledger matrix <baseline> <label=runId...> [--md] [--fail-on fatal|warn|any]
 agent-ledger resume <runId>
-agent-ledger diff <a> <b> [--md] [--fail-on fatal|warn|any]
+agent-ledger diff <a> <b> [--json] [--md] [--text] [--policy file] [--fail-on fatal|warn|any|never]   # run comparison (read-only)
 agent-ledger export <runId> <file> | import <file> [--as ID]
 agent-ledger archive <runId> [--remove] | archives | restore <runId> [--as ID]
 agent-ledger index | query runs|events [--tool T] [--kind K] [--label k=v] …
@@ -520,6 +520,39 @@ inventing numbers (`coverage.notRecorded`). Library: `stats(root,
 `agent-ledger/stats` subpath). Stats does not verify hash chains —
 that is doctor's job.
 
+## Run comparison
+
+**`agent-ledger diff <a> <b>`** compares two recorded runs, read-only
+like doctor/stats (comparing runs in a missing store reports
+`run not found` without creating it). On top of the trajectory diff —
+LCS alignment over the observable events (`tool.call`/`tool.result`/
+`llm.request`/`llm.response`), first fork point, drift classes, signal
+score — it reports a run-level summary of both sides (meta
+name/status/labels, event and observable counts, duration, tool/LLM/
+error counts), candidate-minus-baseline deltas, per-kind/tool/model
+comparisons, label changes, the recorded fork relationship (same run,
+direct fork either way with its `forkedAtSeq`, siblings, or none
+recorded), and the **common prefix**: leading events with equal kind,
+tool and payload, so a fork vs its parent shows exactly where the
+copied prefix ends and `fork.created` diverges from whatever the
+parent did next. JSON is the default output (a superset of the old
+diff object — `identical`/`firstFork`/`entries`/`summary`/`signals`
+stay top-level), `--text` for humans, `--md` for PRs, `--policy file`
+to classify write drift by your policy, `--fail-on
+fatal|warn|any|never` as the CI gate (default `fatal`).
+
+Only recorded fields are compared, with the same honest boundaries as
+stats: no token/cost figures (no normalised field records them),
+duration from `run.started` (`fork.created` for forks) to the last
+`run.finished` after it — an unfinished fork does not inherit its
+parent's finish from the copied prefix — `null` with a named reason
+when unusable, and meta/log disagreement surfaced as warnings rather
+than normalised away. A missing or corrupt named run is an error,
+never a half-report. Library: `compareRuns(root, a, b, {policy})` /
+`comparisonToText` / `comparisonToMarkdown` (also the
+`agent-ledger/diff` subpath). Comparison does not verify hash chains —
+that is doctor's job.
+
 ## Design notes & honest boundaries
 
 - **JSONL first, SQLite as a derived index.** One line = one commit
@@ -562,8 +595,9 @@ prefix by binary search), structured query & saved views over the SQLite
 index (feeding simulator traffic selection and the console), versioned
 redaction profiles (fingerprinted; simulator/attestation know exactly
 what was hidden), whole-store doctor (read-only integrity check), aggregate stats
-(read-only, coverage-labelled),
-127 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
+(read-only, coverage-labelled), run comparison (read-only diff with run
+summaries, fork relationship and common prefix),
+134 tests, CI. Built by the process in [docs/PROCESS.md](docs/PROCESS.md).
 Not yet published to npm. Sibling projects exploring parts of this space:
 [agent-forkpoint](https://github.com/guanyy07/agent-forkpoint) (record/replay
 + CI drift gate), [mcp-gatepost](https://github.com/guanyy07/mcp-gatepost)

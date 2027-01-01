@@ -1,6 +1,51 @@
 # Changelog
 
 ## [Unreleased]
+- Run comparison (0.7 direction, second item): `agent-ledger diff <a>
+  <b> [--json] [--md] [--text] [--policy file] [--fail-on
+  fatal|warn|any|never]` + `compareRuns(root, a, b, opts)` /
+  `comparisonToText` / `comparisonToMarkdown` library API
+  (`src/diff.ts`, existing `./diff` subpath). The trajectory diff gains
+  a run-level layer and becomes read-only by construction like
+  doctor/stats: the CLI dispatches `diff` before `LedgerStore`
+  construction (previously diffing created the store layout), neither
+  store nor index is constructed, and comparing runs in a missing
+  store reports `run not found` (exit 2) without creating anything.
+  The report extends `RunDiff` — `identical`/`firstFork`/`entries`/
+  `summary`/`signals` stay top-level and JSON stays the default
+  output, now a superset of the old diff object — and adds per-run
+  summaries (meta name/status/recordedStatus/labels, meta eventCount
+  vs events read, observable counts, started/finished/duration with
+  named unavailability reasons, finishedOk, tool calls/results/
+  failures/denied, LLM requests/responses, error events under the
+  stats definition, per-run coverage), candidate-minus-baseline
+  deltas (duration delta `null` unless both sides have one),
+  per-kind/tool/model comparisons, label changes, the recorded fork
+  relationship (same-run / candidate-fork-of-baseline /
+  baseline-fork-of-candidate with `forkedAtSeq` / siblings with the
+  shared parent / none-recorded; deeper ancestry is not inferred),
+  and the common prefix (leading events with equal kind/tool/
+  canonical data, ts/hash/runId excluded so a fork's re-chained
+  copied prefix matches its parent, with the divergence event on
+  each side). Alignment is unchanged (LCS over observable events;
+  non-observable events counted per kind, not aligned — a note-only
+  difference still reads trajectory-identical, with the kind delta
+  shown). Duration is first `run.started` (`fork.created` for forks)
+  to the last `run.finished` after it in log order, so an unfinished
+  fork does not inherit its parent's finish from the copied prefix.
+  Only recorded fields are compared; token usage/cost stay
+  `coverage.notRecorded`. A missing/corrupt named run throws (missing
+  -> `run not found: <id>`, corrupt events -> `corrupt event log
+  <id> line N`, unsupported schemaVersion refused, `.`/`..` ids
+  refused) rather than producing a half-report; meta/log disagreement
+  that still allows a faithful comparison (meta runId/eventCount vs
+  directory/log, unknown status, non-string labels, foreign-runId
+  events, unparseable ts, unnamed tool events, model-less
+  llm.requests) is listed in `warnings`. `--policy` classifies write
+  drift by a policy file (as matrix/bisect already did); `--fail-on`
+  gains `never` and is validated (unknown flags/formats exit 2).
+  Comparison does not verify hash chains (doctor does). Tests
+  127 → 134.
 - Aggregate stats (0.7 direction, first item): `agent-ledger stats
   [--json] [--md] [--since ISO] [--until ISO]` + `stats(root, opts)` /
   `statsToText` / `statsToMarkdown` library API (`src/stats.ts`,
