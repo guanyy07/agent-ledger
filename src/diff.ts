@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { canonical, hashValue } from "./hash.js";
 import { isToolError } from "./oracle.js";
 import { isWriteTool } from "./policy.js";
+import { isValidLedgerId } from "./store.js";
 import type { LedgerEvent, Policy, RunStatus } from "./types.js";
 
 /**
@@ -390,9 +391,8 @@ interface ReadRun {
 
 /** Read one named run read-only; throws (never half-reads) on any problem. */
 function readRunForCompare(root: string, runId: string, role: string): ReadRun {
-  // Same id alphabet as the store, plus "." / ".." refused explicitly:
-  // the store's regex alone would let ".." escape runs/.
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId === "." || runId === "..") {
+  // The store's own id check ("." / ".." refused: they would escape runs/).
+  if (!isValidLedgerId(runId)) {
     throw new Error(`invalid run id: ${runId}`);
   }
   const dir = join(root, "runs", runId);

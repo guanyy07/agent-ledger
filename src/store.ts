@@ -33,6 +33,23 @@ export function eventHash(e: Omit<LedgerEvent, "hash">): string {
   return sha256(canonical(e));
 }
 
+/**
+ * Ids that become a single path segment under the store root (run ids,
+ * approval ids). The character class alone is not enough: "." and ".."
+ * match it yet resolve to `runs/` itself / the store root, so a crafted
+ * bundle with `meta.runId: ".."` imported straight into the root — and
+ * archiving that pseudo-run with `remove` then deleted the whole store.
+ * Refuse both explicitly; every id-to-path construction goes through
+ * this check.
+ */
+export function isValidLedgerId(id: unknown): id is string {
+  return typeof id === "string" && /^[A-Za-z0-9._-]+$/.test(id) && id !== "." && id !== "..";
+}
+
+function assertValidLedgerId(id: string, kind: "run" | "approval"): void {
+  if (!isValidLedgerId(id)) throw new Error(`invalid ${kind} id: ${id}`);
+}
+
 export interface ArchiveInfo {
   runId: string;
   /** Path of the archived replay bundle (`archives/<runId>.bundle.json`). */
@@ -160,7 +177,7 @@ export class LedgerStore {
   }
 
   private runDir(runId: string): string {
-    if (!/^[A-Za-z0-9._-]+$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
+    assertValidLedgerId(runId, "run");
     return join(this.root, "runs", runId);
   }
 
@@ -672,12 +689,17 @@ export class LedgerStore {
   // ---- approvals (file queue shared by proxy, CLI and web console) ----
 
   createApproval(req: Omit<ApprovalRequest, "status" | "requestedAt">): ApprovalRequest {
+    // The id becomes `approvals/<id>.json`; an unvalidated id such as
+    // "../escaped" wrote the approval outside the queue (and
+    // decideApproval would happily read/write it back). Same for runId,
+    // which decideApproval later turns into a run directory.
+    assertValidLedgerId(req.id, "approval");
+    assertValidLedgerId(req.runId, "run");
     // Redact under the approval's run profile when that run exists (its
     // meta is re-validated — tampering throws, fail-closed); otherwise
     // this store's profile, else the default.
     let profile = this.redactionProfile ?? DEFAULT_REDACTION_PROFILE;
-    if (/^[A-Za-z0-9._-]+$/.test(req.runId)
-      && existsSync(join(this.root, "runs", req.runId, "meta.json"))) {
+    if (existsSync(join(this.root, "runs", req.runId, "meta.json"))) {
       profile = this.profileForMeta(this.readMeta(req.runId));
     }
     const full: ApprovalRequest = {
@@ -698,6 +720,10 @@ export class LedgerStore {
   }
 
   decideApproval(id: string, granted: boolean, decidedBy = "cli"): ApprovalRequest {
+    // Ids arrive from the CLI and the console URL (decoded), so this is
+    // a trust boundary: refuse anything that is not one path segment
+    // before it reaches the filesystem.
+    assertValidLedgerId(id, "approval");
     const path = join(this.root, "approvals", `${id}.json`);
     if (!existsSync(path)) throw new Error(`approval not found: ${id}`);
     const req = JSON.parse(readFileSync(path, "utf8")) as ApprovalRequest;
@@ -706,7 +732,11 @@ export class LedgerStore {
     req.decidedAt = new Date().toISOString();
     req.decidedBy = decidedBy;
     writeFileSync(path, JSON.stringify(req, null, 2) + "\n");
-    if (existsSync(join(this.runDir(req.runId), "meta.json"))) {
+    // A hand-crafted approval file could carry a traversal runId;
+    // treat it like a missing run (decision stands, nothing appended)
+    // instead of letting runDir throw after the decision was written.
+    if (isValidLedgerId(req.runId)
+      && existsSync(join(this.runDir(req.runId), "meta.json"))) {
       this.append(req.runId, granted ? "approval.granted" : "approval.denied",
         { approvalId: id, decidedBy }, req.tool);
     }
@@ -770,7 +800,7 @@ export class LedgerStore {
   // ---- archival / compaction (ROADMAP 0.3) ----
 
   private archivePath(runId: string): string {
-    if (!/^[A-Za-z0-9._-]+$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
+    assertValidLedgerId(runId, "run");
     return join(this.root, "archives", `${runId}.bundle.json`);
   }
 
@@ -816,7 +846,10 @@ export class LedgerStore {
         return {
           runId: bundle.meta.runId, path: join(dir, f),
           eventCount: bundle.events.length, bundleHash: bundle.bundleHash,
-          removed: !existsSync(join(this.root, "runs", bundle.meta.runId, "meta.json")),
+          // bundle.meta.runId is file content, not a trusted id: never
+          // let it traverse out of runs/ even for an existence probe.
+          removed: !isValidLedgerId(bundle.meta.runId)
+            || !existsSync(join(this.root, "runs", bundle.meta.runId, "meta.json")),
         };
       });
   }

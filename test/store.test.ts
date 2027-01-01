@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LedgerStore } from "../src/store.js";
-import { containsSecret } from "../src/hash.js";
+import { containsSecret, hashValue } from "../src/hash.js";
 
 const fresh = () => new LedgerStore(mkdtempSync(join(tmpdir(), "aledger-")));
 
@@ -128,4 +128,53 @@ test("append lock: fresh lock fails closed, stale lock is stolen, lock released 
   assert.equal(e.seq, 1);
   assert.equal(existsSync(lockPath), false);
   assert.equal(s.verify(r.runId).ok, true);
+});
+
+test("path traversal: '.'/'..' run ids are refused, bundle import cannot escape runs/", () => {
+  const s = fresh();
+  const legit = s.createRun("legit");
+  s.append(legit.runId, "run.finished", { ok: true });
+  // A crafted bundle claiming runId ".." used to import into the store
+  // root itself (meta.json/events.jsonl beside runs/), after which
+  // archiveRun("..", { remove: true }) deleted the entire store.
+  const meta = {
+    schemaVersion: 1, runId: "..", name: "evil", status: "finished",
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    eventCount: 0, headHash: "genesis", labels: {},
+  } as const;
+  const bundle = {
+    format: "agent-ledger/replay-bundle", version: 1,
+    exportedAt: new Date().toISOString(), meta, events: [],
+    bundleHash: hashValue({ meta, events: [] }),
+  } as never;
+  assert.throws(() => s.importBundle(bundle), /invalid run id/);
+  assert.equal(existsSync(join(s.root, "meta.json")), false);
+  assert.equal(existsSync(join(s.root, "events.jsonl")), false);
+  for (const bad of [".", "..", "../x", "a/b"]) {
+    assert.throws(() => s.readMeta(bad), /invalid run id/, bad);
+    assert.throws(() => s.createRun("x", {}, bad), /invalid run id/, bad);
+    assert.throws(() => s.archiveRun(bad, { remove: true, force: true }), /invalid run id/, bad);
+    assert.throws(() => s.restoreArchive(bad), /invalid run id/, bad);
+  }
+  // The legit run is untouched and still verifies.
+  assert.equal(s.verify(legit.runId).ok, true);
+  assert.equal(s.listRuns().length, 1);
+});
+
+test("path traversal: approval ids cannot escape the approvals queue", () => {
+  const s = fresh();
+  const r = s.createRun("a");
+  for (const bad of ["../escaped", "..", ".", "a/b", "/abs"]) {
+    assert.throws(
+      () => s.createApproval({ id: bad, runId: r.runId, tool: "write_file", args: {}, reason: "t" }),
+      /invalid approval id/, bad);
+    assert.throws(() => s.decideApproval(bad, true, "test"), /invalid approval id/, bad);
+  }
+  assert.equal(existsSync(join(s.root, "escaped.json")), false);
+  assert.throws(
+    () => s.createApproval({ id: "apr_ok", runId: "..", tool: "write_file", args: {}, reason: "t" }),
+    /invalid run id/);
+  // Normal ids still work end to end.
+  s.createApproval({ id: "apr_ok", runId: r.runId, tool: "write_file", args: {}, reason: "t" });
+  assert.equal(s.decideApproval("apr_ok", true, "test").status, "granted");
 });
