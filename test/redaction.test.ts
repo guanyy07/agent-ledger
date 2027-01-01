@@ -450,3 +450,61 @@ test("redaction CLI: default/custom profile JSON, bad input exits 2, demo flag",
   assert.deepEqual(meta.redaction, redactionRecord(CUSTOM));
   assert.equal(run("demo", "--bogus").status, 2);
 });
+
+test("redaction: secret-keyed non-string values are hidden wholesale, not leaked", () => {
+  // Real shapes from tool args: credential objects, numeric PINs/session
+  // ids, cookie jars. The key says "secret"; the value's type must not
+  // decide whether it reaches disk.
+  const secret = {
+    password: { value: "hunter2-plain" },
+    api_key: { nested: "plain-secret-value" },
+    credentials: { user: "alice", pass: "hunter2" },
+    cookie: { session: "abc123plain" },
+    pin_password: 12345678,
+    session_id: 987654321,
+    authorization: ["Bearer", "plain-token"],
+  };
+  const out = redact(secret) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(out)) {
+    assert.match(v as string, /^\[REDACTED:[0-9a-f]{8}\]$/, `${k} not redacted: ${JSON.stringify(v)}`);
+  }
+  const raw = JSON.stringify(out);
+  for (const leak of ["hunter2", "plain-secret-value", "alice", "abc123plain", "12345678", "987654321", "plain-token"]) {
+    assert.ok(!raw.includes(leak), `leaked ${leak}`);
+  }
+  // containsSecret agrees before, and is clean after.
+  assert.equal(containsSecret(secret), true);
+  assert.equal(containsSecret(out), false);
+  // Default profile == legacy, custom profile hides its own keys the same way.
+  assert.deepEqual(redactWithProfile(secret, DEFAULT_REDACTION_PROFILE), out);
+  assert.equal(containsSecretWithProfile(secret, DEFAULT_REDACTION_PROFILE), true);
+  const custom = redactWithProfile({ internal_id: { value: 42 } }, CUSTOM) as Record<string, unknown>;
+  assert.match(custom.internal_id as string, /^\[REDACTED:[0-9a-f]{8}\]$/);
+  // Placeholders still distinguish different secrets, and are stable
+  // regardless of object key order.
+  assert.notEqual(redact({ password: { a: 1 } }), redact({ password: { a: 2 } }));
+  assert.deepEqual(
+    redact({ password: { a: 1, b: 2 } }), redact({ password: { b: 2, a: 1 } }));
+  // Non-secret-bearing values under a secret key stay readable, and
+  // ordinary nested data is untouched.
+  assert.deepEqual(
+    redact({ password: null, secret_required: true, cookie: {}, authorization: [],
+      nested: { user: "alice", count: 3 }, token_count: 1234 }),
+    { password: null, secret_required: true, cookie: {}, authorization: [],
+      nested: { user: "alice", count: 3 }, token_count: 1234 });
+  assert.equal(containsSecret({ password: null, secret_required: true }), false);
+  // A secret-shaped object *key* is itself a secret and must not land.
+  const keyed = { ["sk-" + "a".repeat(24)]: "v" };
+  assert.equal(containsSecret(keyed), true);
+  assert.ok(!JSON.stringify(redact(keyed)).includes("sk-"));
+  assert.equal(containsSecret(redact(keyed)), false);
+  // End to end: nothing secret-shaped reaches events.jsonl.
+  const s = fresh();
+  const run = s.createRun("nested-secret-agent");
+  s.append(run.runId, "tool.call", { args: secret }, "login");
+  const disk = readFileSync(join(s.root, "runs", run.runId, "events.jsonl"), "utf8");
+  for (const leak of ["hunter2", "plain-secret-value", "abc123plain", "12345678", "plain-token"]) {
+    assert.ok(!disk.includes(leak), `on disk: ${leak}`);
+  }
+  assert.equal(s.verify(run.runId).ok, true);
+});

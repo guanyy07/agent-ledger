@@ -40,26 +40,58 @@ const SECRET_VALUE = new RegExp(DEFAULT_SECRET_VALUE_PATTERN);
  *
  * Redact secrets *before* anything reaches disk. Placeholders keep a short
  * hash suffix (`[REDACTED:ab12cd34]`) so two different tokens still diff as
- * different, without revealing either. A string is replaced wholesale when
- * its key matches a key pattern or its content matches a value pattern.
+ * different, without revealing either. A value under a key matching a key
+ * pattern is replaced wholesale *whatever its type* — credential objects
+ * (`{credentials: {user, pass}}`), numeric PINs/session ids and cookie
+ * jars are secrets too, and recursing into them with the inner keys as
+ * hints leaked them verbatim. Only values that cannot carry a secret
+ * (null/undefined, booleans, empty object/array) stay readable under a
+ * secret key, so metadata like `password_required: true` survives. A
+ * string matching a value pattern is replaced wherever it appears,
+ * including as an object key.
  */
+
+/** True when `value` could carry secret material (see above). */
+function carriesSecret(value: unknown): boolean {
+  if (value === null || value === undefined || typeof value === "boolean") return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return true; // string (even empty, as before), number, bigint, …
+}
+
+function placeholder(value: unknown): string {
+  // Strings keep the historical hash input, so existing placeholders for
+  // string secrets are unchanged. Other types hash their canonical form
+  // (key-order independent); unhashable shapes (circular, …) still fail
+  // closed with a fixed placeholder instead of leaking or crashing here.
+  let input: string;
+  if (typeof value === "string") input = value;
+  else if (typeof value === "bigint") input = `bigint:${value}`;
+  else {
+    try { input = canonical(value); }
+    catch { input = "agent-ledger:unhashable-secret"; }
+  }
+  return `[REDACTED:${sha256(input).slice(0, 8)}]`;
+}
+
 export function redactWithPatterns(
   value: unknown,
   keyPatterns: readonly RegExp[],
   valuePatterns: readonly RegExp[],
   keyHint = "",
 ): unknown {
+  if (keyPatterns.some((re) => re.test(keyHint)) && carriesSecret(value)) {
+    return placeholder(value);
+  }
   if (typeof value === "string") {
-    if (keyPatterns.some((re) => re.test(keyHint)) || valuePatterns.some((re) => re.test(value))) {
-      return `[REDACTED:${sha256(value).slice(0, 8)}]`;
-    }
-    return value;
+    return valuePatterns.some((re) => re.test(value)) ? placeholder(value) : value;
   }
   if (Array.isArray(value)) return value.map((v) => redactWithPatterns(v, keyPatterns, valuePatterns, keyHint));
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactWithPatterns(v, keyPatterns, valuePatterns, k);
+      const key = valuePatterns.some((re) => re.test(k)) ? placeholder(k) : k;
+      out[key] = redactWithPatterns(v, keyPatterns, valuePatterns, k);
     }
     return out;
   }
@@ -76,7 +108,9 @@ export function containsSecretWithPatterns(
   if (Array.isArray(value)) return value.some((v) => containsSecretWithPatterns(v, keyPatterns, valuePatterns));
   if (value !== null && typeof value === "object") {
     return Object.entries(value as Record<string, unknown>).some(
-      ([k, v]) => (keyPatterns.some((re) => re.test(k)) && typeof v === "string" && v.length > 0 && !v.startsWith("[REDACTED:"))
+      ([k, v]) => valuePatterns.some((re) => re.test(k))
+        || (keyPatterns.some((re) => re.test(k)) && carriesSecret(v)
+          && !(typeof v === "string" && (v.length === 0 || v.startsWith("[REDACTED:"))))
         || containsSecretWithPatterns(v, keyPatterns, valuePatterns),
     );
   }

@@ -1,6 +1,25 @@
 # Changelog
 
 ## [Unreleased]
+- Redaction hardening (security): a value under a secret-matching key is
+  now hidden wholesale whatever its type. Previously only strings were
+  redacted, so credential objects (`{password: {value: "…"}}`,
+  `{credentials: {user, pass}}`, `{cookie: {session: "…"}}`), numeric
+  PINs/session ids (`{session_id: 987654321}`) and secret-shaped object
+  keys reached `events.jsonl` verbatim, and `containsSecret` reported
+  them clean (reproduced before the fix). `redactWithPatterns` in
+  `src/hash.ts` now replaces any secret-keyed value that can carry
+  secret material with the usual `[REDACTED:<hash8>]` placeholder
+  (canonical-form hash for non-strings, so placeholders still
+  distinguish different secrets and are key-order independent; string
+  placeholders are byte-identical to before), and
+  `containsSecretWithPatterns` agrees. Values that cannot carry a
+  secret (`null`, booleans, empty object/array — e.g.
+  `password_required: true`) stay readable. This applies to the default
+  profile and custom profiles alike; profile patterns and fingerprints
+  are unchanged, so runs recorded earlier under the same fingerprint
+  may already contain such values — redaction cannot rewrite history,
+  treat old ledgers accordingly. Tests 162 → 163.
 - Crash recovery for interrupted appends: `agent-ledger recover
   <runId> [--dry-run] [--json]` + `store.recover(runId, {dryRun})`
   (`RecoveryReport` exported from the package root). Append writes

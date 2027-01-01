@@ -239,12 +239,17 @@ of two hardcoded regexes nobody can see:
 
 `secretKeyPatterns` are regex sources matched **case-insensitively**
 against object keys; `secretValuePatterns` are matched
-**case-sensitively** against string values. A matching string is replaced
-wholesale with `[REDACTED:<hash8>]`, exactly as before. The built-in
+**case-sensitively** against string values (including object keys). A
+value under a matching key is replaced wholesale with
+`[REDACTED:<hash8>]` whatever its type — credential objects
+(`{credentials: {user, pass}}`), numeric PINs/session ids and cookie
+jars are hidden whole, not recursed into; only values that cannot carry
+a secret (`null`, booleans, empty object/array) stay readable, so
+metadata like `password_required: true` survives. The built-in
 **default profile** (`agent-ledger redaction` prints it) is built from the
-same pattern strings the legacy hardcoded redaction compiled, so default
-behaviour is unchanged byte-for-byte — custom profiles are for hiding
-*more* (internal ids, customer references, your own token formats).
+same pattern strings the legacy hardcoded redaction compiled — custom
+profiles are for hiding *more* (internal ids, customer references, your
+own token formats).
 
 Every run records its rules: the full normalised profile plus its
 **fingerprint** (sha256 over the canonical profile; field order
