@@ -1,6 +1,20 @@
 # Changelog
 
 ## [Unreleased]
+- Git snapshot `dirtyHash` now covers the index (data integrity): it
+  hashed only the porcelain status code, path and worktree bytes, so
+  two states with the same code and worktree but different staged
+  content — e.g. `MM` with a different blob staged, or `AM`/`MD` —
+  hashed identically, and `verifyGitSnapshot` reported a match (and a
+  snapshot-required fork proceeded) against a tree whose staged
+  content was not what the agent saw (reproduced). Each changed path's
+  record now includes its index entry (mode + blob id per stage, via
+  literal pathspecs so glob characters in filenames cannot match a
+  different file; unmerged paths contribute every conflict stage),
+  and renames/copies record their source path too, so renames from
+  different sources to one destination no longer collide. Snapshots
+  recorded before this change hash differently and will report a
+  mismatch — the fail-closed direction. Tests 185 → 186.
 - Default redaction now covers more issuer token prefixes (security):
   the value pattern knew `sk-`, `ghp_`, `github_pat_`, `xox[baprs]-`,
   `AKIA…` and PEM headers, so Hugging Face `hf_…`, npm `npm_…`,

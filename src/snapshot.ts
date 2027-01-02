@@ -17,8 +17,14 @@ import { canonical, sha256 } from "./hash.js";
  *
  * Privacy: only hashes and counts are recorded — no file contents, no
  * paths. `dirtyHash` covers, per changed/untracked path (sorted): the
- * porcelain status code, the path, the file mode, and a sha256 of the
- * file content (symlinks hash their target, never followed). Ignored
+ * porcelain status code, the path (plus the source path for renames/
+ * copies), the index entry (mode + blob id per stage, or none), the
+ * worktree file mode, and a sha256 of the worktree file content
+ * (symlinks hash their target, never followed). The index entry is
+ * what makes staged content visible: without it, two states with the
+ * same status code and worktree bytes but different staged bytes
+ * (e.g. `MM` with a different blob staged) hashed identically and
+ * verified as a match. Ignored
  * files are excluded, matching git's own view. Anything ambiguous —
  * not a repo, no HEAD commit, unreadable/oversized file — fails closed
  * with an error instead of recording a partial snapshot.
@@ -83,6 +89,36 @@ function hashFile(path: string, budget: { left: number }): string {
   return hash.digest("hex");
 }
 
+/**
+ * Index entries (`mode:blobId:stage`, sorted) for the given paths, keyed
+ * by exact path; absent paths (untracked, staged deletions) get no entry.
+ * Unmerged paths yield one entry per conflict stage. Literal pathspecs
+ * keep glob characters in filenames from matching other files, and the
+ * exact-key lookup discards anything a directory pathspec pulled in.
+ */
+function readIndexEntries(root: string, paths: string[]): Map<string, string[]> {
+  const byPath = new Map<string, string[]>();
+  const unique = [...new Set(paths)];
+  for (let i = 0; i < unique.length; i += 256) { // stay well under ARG_MAX
+    const batch = unique.slice(i, i + 256);
+    const raw = git(root, ["ls-files", "--stage", "-z", "--", ...batch.map((p) => `:(literal)${p}`)]);
+    for (const field of raw.split("\0")) {
+      if (!field) continue;
+      const tab = field.indexOf("\t");
+      const [mode, oid, stage] = field.slice(0, tab).split(" ");
+      const path = field.slice(tab + 1);
+      if (!mode || !oid || !stage || tab < 0) {
+        throw new Error(`unexpected git ls-files output (fail-closed, no partial snapshot)`);
+      }
+      const list = byPath.get(path) ?? [];
+      list.push(`${mode}:${oid}:${stage}`);
+      byPath.set(path, list);
+    }
+  }
+  for (const list of byPath.values()) list.sort();
+  return byPath;
+}
+
 /** Capture HEAD + dirty-state hash for the repo containing `cwd`. */
 export function captureGitSnapshot(cwd = process.cwd()): GitSnapshot {
   const root = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
@@ -97,13 +133,19 @@ export function captureGitSnapshot(cwd = process.cwd()): GitSnapshot {
   // -z: NUL-separated, no quoting; renames emit "XY new\0old\0".
   const raw = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   const fields = raw.split("\0").filter((f) => f.length > 0);
+  const entries: Array<{ code: string; path: string; oldPath?: string }> = [];
+  for (let i = 0; i < fields.length; i++) {
+    const code = fields[i].slice(0, 2);
+    const path = fields[i].slice(3);
+    // Rename/copy: the following field is the source path — record it too,
+    // or renames from different sources to the same destination collide.
+    const oldPath = code.includes("R") || code.includes("C") ? fields[++i] : undefined;
+    entries.push({ code, path, ...(oldPath !== undefined ? { oldPath } : {}) });
+  }
+  const indexEntries = readIndexEntries(root, entries.flatMap((e) => e.oldPath ? [e.path, e.oldPath] : [e.path]));
   const records: string[] = [];
   const budget = { left: MAX_HASH_BYTES };
-  for (let i = 0; i < fields.length; i++) {
-    const entry = fields[i];
-    const code = entry.slice(0, 2);
-    const path = entry.slice(3);
-    if (code.includes("R") || code.includes("C")) i += 1; // skip the old-path field
+  for (const { code, path, oldPath } of entries) {
     let contentHash: string;
     try {
       const st = lstatSync(join(root, path));
@@ -112,7 +154,12 @@ export function captureGitSnapshot(cwd = process.cwd()): GitSnapshot {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") contentHash = "deleted";
       else throw err;
     }
-    records.push(canonical({ code, path, contentHash }));
+    records.push(canonical({
+      code, path, ...(oldPath !== undefined ? { oldPath } : {}),
+      index: indexEntries.get(path) ?? null,
+      ...(oldPath !== undefined ? { oldIndex: indexEntries.get(oldPath) ?? null } : {}),
+      contentHash,
+    }));
   }
   records.sort();
   return {

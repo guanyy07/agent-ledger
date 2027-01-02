@@ -193,6 +193,36 @@ test("git snapshot: clean, dirty, untracked, and content changes hash differentl
   assert.ok(!JSON.stringify(dirty).includes("tracked.txt"));
 });
 
+test("git snapshot: staged (index) content is hashed, not just the worktree", () => {
+  const dir = gitRepo();
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+  // "MM": index and worktree both differ from HEAD. Changing only the
+  // staged blob (same status code, same worktree bytes) must change the
+  // hash — previously it verified as a match against the old snapshot.
+  writeFileSync(join(dir, "tracked.txt"), "staged A\n");
+  git("add", "tracked.txt");
+  writeFileSync(join(dir, "tracked.txt"), "worktree\n");
+  const stagedA = captureGitSnapshot(dir);
+  writeFileSync(join(dir, "tracked.txt"), "staged B\n");
+  git("add", "tracked.txt");
+  writeFileSync(join(dir, "tracked.txt"), "worktree\n");
+  const stagedB = captureGitSnapshot(dir);
+  assert.notEqual(stagedB.dirtyHash, stagedA.dirtyHash);
+  assert.equal(verifyGitSnapshot(stagedA, dir).matches, false);
+  assert.equal(verifyGitSnapshot(stagedB, dir).matches, true);
+
+  // Glob characters in a filename must not make the index lookup match a
+  // different file: "a[1].txt" staged, then re-staged with other content.
+  writeFileSync(join(dir, "a[1].txt"), "one\n");
+  git("add", "a[1].txt");
+  writeFileSync(join(dir, "a[1].txt"), "worktree\n");
+  const globA = captureGitSnapshot(dir);
+  writeFileSync(join(dir, "a[1].txt"), "two\n");
+  git("add", "a[1].txt");
+  writeFileSync(join(dir, "a[1].txt"), "worktree\n");
+  assert.notEqual(captureGitSnapshot(dir).dirtyHash, globA.dirtyHash);
+});
+
 test("git snapshot: non-repo and malformed records fail closed", () => {
   const dir = mkdtempSync(join(tmpdir(), "aledger-nogit-"));
   assert.throws(() => captureGitSnapshot(dir), /git .* failed/);
