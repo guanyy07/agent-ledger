@@ -27,8 +27,17 @@ export function hashValue(value: unknown): string {
  */
 export const DEFAULT_SECRET_KEY_PATTERN =
   "(api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|authorization|bearer|private[_-]?key|credential|session[_-]?id|cookie)";
+// Value alternatives, by issuer prefix: OpenAI-style `sk-`, Stripe
+// `sk_/rk_(live|test)_`, GitHub `gh[pousr]_` + fine-grained
+// `github_pat_`, GitLab `glpat-`, Hugging Face `hf_`, npm `npm_`,
+// PyPI `pypi-` (macaroons run long — the 50-char floor keeps package
+// names like `pypi-some-package` readable), DigitalOcean `dop_v1_`,
+// Google API keys `AIza…` (39 chars total), Slack `xox[baprs]-`, AWS
+// access key ids `AKIA…`, and PEM private-key headers. Length floors
+// sit well above the bare prefixes so ordinary words/identifiers that
+// merely start alike (`hf_model`, `sk_live_demo`) stay readable.
 export const DEFAULT_SECRET_VALUE_PATTERN =
-  "(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)";
+  "(sk-[A-Za-z0-9_-]{16,}|(sk|rk)_(live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{50,}|dop_v1_[0-9a-f]{32,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)";
 
 const SECRET_KEY = new RegExp(DEFAULT_SECRET_KEY_PATTERN, "i");
 const SECRET_VALUE = new RegExp(DEFAULT_SECRET_VALUE_PATTERN);

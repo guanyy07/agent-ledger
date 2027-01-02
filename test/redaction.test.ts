@@ -86,6 +86,47 @@ test("redaction: default profile is exactly the legacy hardcoded rules", () => {
   assert.match(out.apiKey, /^\[REDACTED:[0-9a-f]{8}\]$/);
 });
 
+test("redaction: default value rules cover common issuer token prefixes", () => {
+  // Fake samples shaped like the real formats (never real credentials).
+  // Each of these used to slip past the value pattern and land on disk
+  // verbatim whenever it appeared under an innocuous key.
+  const secrets = [
+    "hf_" + "Ab3dEf6h".repeat(5),                    // Hugging Face
+    "npm_" + "Ab3dEf6h".repeat(5),                   // npm
+    "glpat-" + "Ab3dEf6h-_".repeat(2),               // GitLab PAT
+    "AIzaSy" + "Ab3dEf6h-_".repeat(3) + "Ab3",       // Google API key (39 chars)
+    "sk_live_" + "Ab3dEf6h".repeat(3),               // Stripe secret
+    "sk_test_" + "Ab3dEf6h".repeat(3),               // Stripe test secret
+    "rk_live_" + "Ab3dEf6h".repeat(3),               // Stripe restricted
+    "pypi-" + "AgEIcHlwaS5vcmc".repeat(4),           // PyPI macaroon
+    "dop_v1_" + "a1b2c3d4".repeat(8),                // DigitalOcean
+    "gho_" + "Ab3dEf6h".repeat(5),                   // GitHub OAuth (ghp_ siblings)
+    "ghu_" + "Ab3dEf6h".repeat(5),
+    "ghs_" + "Ab3dEf6h".repeat(5),
+    "ghr_" + "Ab3dEf6h".repeat(5),
+  ];
+  for (const s of secrets) {
+    assert.equal(containsSecret(s), true, `not detected: ${s.slice(0, 12)}…`);
+    assert.match(redact(s) as string, /^\[REDACTED:[0-9a-f]{8}\]$/, `not redacted: ${s.slice(0, 12)}…`);
+    // Embedded in prose / under an innocuous key it must still hide.
+    const wrapped = redact({ note: `deploy used ${s} yesterday` }) as { note: string };
+    assert.match(wrapped.note, /^\[REDACTED:[0-9a-f]{8}\]$/);
+    assert.equal(containsSecret({ note: `deploy used ${s} yesterday` }), true);
+  }
+  // Look-alikes stay readable: bare prefixes, short suffixes, ordinary
+  // identifiers and package names must not be redacted.
+  const innocent = [
+    "hf_model", "npm_package_name", "sk_live_demo", "glpat-short",
+    "pypi-some-package-name", "dop_v1_draft", "AIzaSyShort",
+    "the hf_ and npm_ prefixes denote tokens",
+    "gho_story", "rk_test_fixture",
+  ];
+  for (const s of innocent) {
+    assert.equal(containsSecret(s), false, `false positive: ${s}`);
+    assert.equal(redact(s), s, `false positive: ${s}`);
+  }
+});
+
 test("redaction: parse is strict and fail-closed", () => {
   const good = { version: 1, name: "p", secretKeyPatterns: ["token"], secretValuePatterns: [] };
   assert.deepEqual(parseRedactionProfile(JSON.stringify(good)), good);

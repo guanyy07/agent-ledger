@@ -1,6 +1,18 @@
 # Changelog
 
 ## [Unreleased]
+- Default redaction now covers more issuer token prefixes (security):
+  the value pattern knew `sk-`, `ghp_`, `github_pat_`, `xox[baprs]-`,
+  `AKIA…` and PEM headers, so Hugging Face `hf_…`, npm `npm_…`,
+  GitLab `glpat-…`, Google `AIza…` and Stripe `sk_live_…` keys were
+  recorded verbatim whenever they appeared under an innocuous key
+  (reproduced). Added those plus Stripe `sk_test_/rk_(live|test)_`,
+  GitHub `gh[ousr]_` siblings, PyPI `pypi-…` (50-char floor, macaroons
+  run long) and DigitalOcean `dop_v1_…`, with length floors that keep
+  look-alike identifiers (`hf_model`, `sk_live_demo`, package names)
+  readable. The default profile fingerprint changes accordingly; runs
+  already recorded keep the profile stored in their meta. Tests
+  184 → 185.
 - MCP proxy: server→client requests are no longer mistaken for tool
   results (data integrity). JSON-RPC ids are per-direction, but the
   proxy matched any server message whose id was a pending `tools/call`
