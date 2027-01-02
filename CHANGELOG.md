@@ -1,6 +1,18 @@
 # Changelog
 
 ## [Unreleased]
+- Materialise: the overlap check now resolves symlinks (security).
+  The target was compared lexically (`resolve()`) against the
+  realpath'd repo root, so a symlinked parent pointing into the repo
+  (`link -> <repo>`, target `link/nested`) passed as "outside" and
+  `git worktree add` created the checkout inside the live worktree
+  the check exists to protect (reproduced). The target is now
+  canonicalised first — longest existing ancestor realpath'd, the
+  not-yet-created tail re-appended, dangling symlink ancestors
+  followed manually so a link to a not-yet-created dir inside the
+  repo is refused too; unresolvable paths fail closed. A symlinked
+  parent pointing outside the repo still materialises normally.
+  Tests 186 → 188.
 - Git snapshot `dirtyHash` now covers the index (data integrity): it
   hashed only the porcelain status code, path and worktree bytes, so
   two states with the same code and worktree but different staged

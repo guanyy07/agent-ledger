@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, readlinkSync, realpathSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { canonical, sha256 } from "./hash.js";
 
 /**
@@ -225,11 +225,52 @@ function isInside(parent: string, child: string): boolean {
 }
 
 /**
+ * Canonical form of a path that may not exist yet: `realpath` the
+ * longest existing ancestor and re-append the not-yet-created tail.
+ * Plain `resolve()` is lexical, so a symlinked parent
+ * (`link -> <repo>`, target `link/nested`) sailed past the overlap
+ * check below and `git worktree add` created the checkout *inside*
+ * the live worktree (reproduced). A broken symlink ancestor (link to
+ * a not-yet-created dir inside the repo) makes `realpath` throw, so
+ * follow it manually — otherwise the same bypass reopens through a
+ * dangling link. Anything unresolvable fails closed.
+ */
+function canonicalizePath(path: string): string {
+  let cur = resolve(path);
+  const tail: string[] = [];
+  for (let hops = 0; hops < 40; hops++) {
+    try {
+      return join(realpathSync(cur), ...tail);
+    } catch { /* cur does not (fully) exist — walk up / follow link */ }
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) {
+        throw new Error(`refusing to materialise into ${path}: cannot resolve ${cur} (fail-closed)`);
+      }
+      tail.unshift(basename(cur));
+      cur = parent;
+      continue;
+    }
+    if (!st.isSymbolicLink()) {
+      throw new Error(`refusing to materialise into ${path}: cannot resolve ${cur} (fail-closed)`);
+    }
+    cur = resolve(dirname(cur), readlinkSync(cur), ...tail);
+    tail.length = 0;
+  }
+  throw new Error(`refusing to materialise into ${path}: too many symlink hops (fail-closed)`);
+}
+
+/**
  * Materialise a recorded git snapshot as a *separate* checkout
  * (`git worktree add --detach`) so a fork can resume from the code the
  * agent actually saw. The live worktree is never touched: the target must
- * be outside the source repo (and not contain it), must not already hold
- * anything, and the recorded commit must exist locally — anything else
+ * be outside the source repo (and not contain it, symlinks resolved —
+ * a symlinked parent pointing into the repo counts as inside), must not
+ * already hold anything, and the recorded commit must exist locally —
+ * anything else
  * fails closed before a checkout is created. Only the recorded commit is
  * restored; uncommitted changes were recorded as hashes only, so a dirty
  * snapshot materialises as the clean commit plus an explicit warning.
@@ -242,8 +283,12 @@ export function materializeGitSnapshot(
   const snap = parseGitSnapshot(recorded);
   const root = realpathSync(git(opts.repoDir, ["rev-parse", "--show-toplevel"]).trim());
   const target = resolve(opts.targetDir);
-  if (target === root || isInside(root, target) || isInside(target, root)) {
-    throw new Error(`refusing to materialise into ${target}: it overlaps the live worktree ${root} (materialisation is always a separate directory)`);
+  // Overlap is judged on the canonical path, not the lexical one: a
+  // symlinked parent must not smuggle the checkout into the live tree.
+  const canonical = canonicalizePath(target);
+  if (canonical === root || isInside(root, canonical) || isInside(canonical, root)) {
+    const via = canonical === target ? "" : ` (resolves to ${canonical})`;
+    throw new Error(`refusing to materialise into ${target}${via}: it overlaps the live worktree ${root} (materialisation is always a separate directory)`);
   }
   if (existsSync(target)) {
     const st = lstatSync(target);

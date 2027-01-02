@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LedgerStore } from "../src/store.js";
@@ -122,4 +122,39 @@ test("materializeSnapshot: standalone checkout from the recorded checkpoint", ()
   const res = s.materializeSnapshot(r.runId, dir, target);
   assert.equal(res.seq, cp.seq);
   assert.equal(readFileSync(join(target, "tracked.txt"), "utf8"), "v1\n");
+});
+
+test("materialise: symlinked parent into the live tree is refused, nothing created", () => {
+  // The overlap check used to compare the lexical target against the
+  // realpath'd repo root, so `link -> <repo>` + target `link/nested`
+  // passed as "outside" and the checkout was created inside the live
+  // worktree. A dangling link to a not-yet-created dir in the repo
+  // must be refused the same way (realpath throws on it).
+  const { dir } = gitRepo();
+  const snap = captureGitSnapshot(dir);
+  const holder = mkdtempSync(join(tmpdir(), "aledger-link-"));
+  symlinkSync(dir, join(holder, "link-to-repo"));
+  assert.throws(
+    () => materializeGitSnapshot(snap, { repoDir: dir, targetDir: join(holder, "link-to-repo", "nested-wt") }),
+    /overlaps the live worktree/,
+  );
+  assert.ok(!existsSync(join(dir, "nested-wt")), "no checkout inside the live tree");
+  symlinkSync(join(dir, "ghost-dir"), join(holder, "dangling"));
+  assert.throws(
+    () => materializeGitSnapshot(snap, { repoDir: dir, targetDir: join(holder, "dangling", "wt") }),
+    /overlaps the live worktree/,
+  );
+  assert.ok(!existsSync(join(dir, "ghost-dir")), "dangling link target not created");
+});
+
+test("materialise: symlinked parent outside the repo still works", () => {
+  const { dir } = gitRepo();
+  const snap = captureGitSnapshot(dir);
+  const elsewhere = mkdtempSync(join(tmpdir(), "aledger-elsewhere-"));
+  const holder = mkdtempSync(join(tmpdir(), "aledger-link-"));
+  symlinkSync(elsewhere, join(holder, "link-out"));
+  const target = join(holder, "link-out", "fork-wt");
+  const res = materializeGitSnapshot(snap, { repoDir: dir, targetDir: target });
+  assert.equal(res.head, snap.head);
+  assert.equal(readFileSync(join(elsewhere, "fork-wt", "tracked.txt"), "utf8"), "v1\n");
 });
