@@ -146,7 +146,11 @@ table (`agent-ledger matrix <baseline> gpt-x=<runId> claude-y=<runId> --md`),
 and pin a checkpoint to the worktree it ran against:
 `agent-ledger checkpoint <runId> --git-dir .` records HEAD + a dirty-state
 hash (no contents, no paths); `fork --git-dir . --require-snapshot` then
-refuses to fork if the tree no longer matches. The worktree itself is
+refuses to fork if the tree no longer matches. Fork verifies the parent
+first (chain + meta/event shape, the same check bundle import applies)
+and refuses an unverified parent — re-chaining the copied prefix must
+never launder a tampered or malformed run into a clean child; repair
+crash damage with `recover` first. The worktree itself is
 never modified — to resume from the recorded code, `fork --git-dir .
 --materialize ../fork-wt` checks the recorded commit out into a *separate*
 directory (`git worktree add --detach`; refuses non-empty/overlapping
@@ -531,8 +535,11 @@ permanently. The guard reads only the log tail (expanding backwards
 for large final events), so recording stays O(tail); it checks tail
 agreement, not the whole chain — full-chain proof remains `verify` /
 `doctor`, whose crash-shaped findings now point at `recover
---dry-run` first. `verify` also now checks seq continuity and event
-runId, matching doctor.
+--dry-run` first. `verify` also checks seq continuity, event runId,
+and the full meta/event shape bundle import enforces (known status and
+event kinds, object `data`, string-valued labels, parseable timestamps)
+— a re-chained but malformed run no longer verifies, exports, signs, or
+archives as if it were sound.
 
 ## Aggregate stats
 

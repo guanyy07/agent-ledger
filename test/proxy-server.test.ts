@@ -110,3 +110,35 @@ test("web console: runs, timeline, diff, approvals, fork over HTTP", async () =>
     server.close();
   }
 });
+
+test("MCP proxy: batch, non-JSON and malformed tools/call are never forwarded", async () => {
+  const store = new LedgerStore(mkdtempSync(join(tmpdir(), "aledger-")));
+  const run = store.createRun("proxy-malformed");
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const out = collect(output);
+  const proxy = new McpProxy({
+    store, runId: run.runId, policy: DEFAULT_POLICY,
+    command: process.execPath, args: [echoServer],
+    input, output,
+  });
+  // A batch wrapping a denied tool: no top-level method, used to pass
+  // through unexamined. Same for a non-JSON line, and for tools/call
+  // with a non-string name / non-object arguments (used to be recorded
+  // verbatim, poisoning the run).
+  input.write(JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "shell_exec", arguments: { cmd: "rm -rf /" } } }]) + "\n");
+  input.write("this is not json\n");
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: 42, arguments: { cmd: "x" } } }) + "\n");
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: { name: "read_file", arguments: "not-an-object" } }) + "\n");
+  await wait(400);
+  proxy.close();
+  const lines = out.lines();
+  assert.equal(lines.length, 4, "four errors, no forwarded results");
+  assert.ok(lines.every((l) => l.error && !l.result));
+  assert.equal(proxy.stats.allowed, 0);
+  assert.equal(proxy.stats.passthrough, 0);
+  assert.equal(store.verify(run.runId).ok, true, "run not poisoned by malformed calls");
+});

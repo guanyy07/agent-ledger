@@ -104,14 +104,39 @@ export class McpProxy {
 
   async handleClientMessage(msg: JsonRpc): Promise<void> {
     const { store, runId, policy } = this.opts;
+    // A batch array (or any non-object) has no `method`, so it used to
+    // fall into passthrough and reach the server with its tools/call
+    // members never policy-checked or recorded. Fail closed instead:
+    // nothing unexamined is forwarded.
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      this.stats.denied += 1;
+      this.sendToClient({ jsonrpc: "2.0", id: null,
+        error: { code: -32600, message: "agent-ledger: batched/non-object JSON-RPC messages are not forwarded (policy cannot examine them)" } });
+      return;
+    }
     if (msg.method !== "tools/call") {
       this.stats.passthrough += 1;
       this.sendToServer(msg);
       return;
     }
-    const params = (msg.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
-    const tool = params.name ?? "unknown";
-    const args = params.arguments ?? {};
+    const params = (msg.params ?? {}) as { name?: unknown; arguments?: unknown };
+    // Client-supplied name/arguments are untrusted shapes: a non-string
+    // name or non-object arguments used to be recorded verbatim,
+    // poisoning the run (verify/export/sign then refuse it forever).
+    // Reject as invalid params, forward nothing, record the denial.
+    if (typeof params.name !== "string" || params.name.length === 0
+      || (params.arguments !== undefined
+        && (typeof params.arguments !== "object" || params.arguments === null
+          || Array.isArray(params.arguments)))) {
+      this.stats.denied += 1;
+      const why = "malformed tools/call params (name must be a non-empty string, arguments an object)";
+      store.append(runId, "tool.result", { result: { error: why }, denied: true, malformed: true },
+        typeof params.name === "string" ? params.name : undefined);
+      this.sendToClient({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32602, message: `agent-ledger: ${why}` } });
+      return;
+    }
+    const tool = params.name;
+    const args = (params.arguments ?? {}) as Record<string, unknown>;
     const verdict = this.engine.evaluate(tool, args);
     if (verdict.dryRun && verdict.wouldDecision !== "allow") this.stats.dryRunWouldBlock += 1;
     store.append(runId, "tool.call", { args, isWrite: verdict.isWrite }, tool);
@@ -147,7 +172,15 @@ export class McpProxy {
       if (!line) continue;
       let msg: JsonRpc;
       try { msg = JSON.parse(line) as JsonRpc; }
-      catch { this.child.stdin.write(line + "\n"); continue; } // not JSON-RPC: pass raw
+      catch {
+        // Not JSON: forwarding it raw would hand the server bytes the
+        // policy layer never examined (a lenient downstream parser is
+        // all a bypass needs). JSON-RPC parse error, nothing forwarded.
+        this.stats.denied += 1;
+        this.sendToClient({ jsonrpc: "2.0", id: null,
+          error: { code: -32700, message: "agent-ledger: unparseable message not forwarded" } });
+        continue;
+      }
       await this.handleClientMessage(msg);
     }
   }

@@ -87,14 +87,14 @@ function isParseableTimestamp(value: unknown): value is string {
  * preserved (attested bundles carry them); legacy bundles without
  * `schemaVersion`/`redaction` still import.
  *
- * Shared with attestation (`verifyBundleIntegrity` in attest.ts): a
- * bundle that import would refuse must not verify as intact or be
- * signable either — one definition of a well-formed bundle, so the
- * two checks cannot drift apart. Returns the first problem found, or
- * null when the bundle is well-formed.
+ * Shared with attestation (`verifyBundleIntegrity` in attest.ts) and
+ * with in-store `verify()` (via the meta/events halves below): a bundle
+ * that import would refuse must not verify as intact, be signable, or
+ * sit in the store as a "verified" run either — one definition of
+ * well-formed, so the checks cannot drift apart. Returns the first
+ * problem found, or null when the bundle is well-formed.
  */
-export function bundleShapeProblem(bundle: ReplayBundle): string | null {
-  const meta: unknown = bundle.meta;
+function metaShapeProblem(meta: unknown): string | null {
   if (!isPlainObject(meta)) return "meta is not an object";
   if (typeof meta.runId !== "string" || meta.runId.length === 0) {
     return "meta.runId is not a non-empty string";
@@ -129,15 +129,27 @@ export function bundleShapeProblem(bundle: ReplayBundle): string | null {
   if (typeof meta.headHash !== "string" || meta.headHash.length === 0) {
     return "meta.headHash is not a non-empty string";
   }
-  if (!Array.isArray(bundle.events)) return "events is not an array";
+  return null;
+}
+
+/**
+ * Event-shape half of the well-formed check. With `checkChain` the
+ * source hash chain must also verify as-is (bundle import/attestation);
+ * without it, only shape is judged — `verify()` runs its own chain loop
+ * first so it can report `badSeq`, then asks this for the rest.
+ */
+function eventsShapeProblem(
+  events: unknown, runId: unknown, checkChain: boolean,
+): string | null {
+  if (!Array.isArray(events)) return "events is not an array";
   let prev = "genesis";
-  for (const [i, raw] of bundle.events.entries()) {
+  for (const [i, raw] of events.entries()) {
     const event: unknown = raw;
     if (!isPlainObject(event)) return `events[${i}] is not an object`;
     if (event.seq !== i) {
       return `events[${i}] has seq ${JSON.stringify(event.seq)} (seq must be contiguous from 0)`;
     }
-    if (event.runId !== meta.runId) {
+    if (event.runId !== runId) {
       return `event seq ${i} belongs to a different run: ${JSON.stringify(event.runId)}`;
     }
     if (typeof event.kind !== "string" || !EVENT_KINDS.has(event.kind)) {
@@ -150,19 +162,31 @@ export function bundleShapeProblem(bundle: ReplayBundle): string | null {
     if (event.tool !== undefined && typeof event.tool !== "string") {
       return `event seq ${i} tool is not a string`;
     }
-    if (event.prevHash !== prev) {
-      return `hash chain broken at seq ${i}: prevHash mismatch`;
+    if (checkChain) {
+      if (event.prevHash !== prev) {
+        return `hash chain broken at seq ${i}: prevHash mismatch`;
+      }
+      const { hash, ...rest } = event;
+      if (typeof hash !== "string" || eventHash(rest as Omit<LedgerEvent, "hash">) !== hash) {
+        return `hash chain broken at seq ${i}: hash mismatch (tampered or corrupted)`;
+      }
+      prev = hash;
     }
-    const { hash, ...rest } = event;
-    if (typeof hash !== "string" || eventHash(rest as Omit<LedgerEvent, "hash">) !== hash) {
-      return `hash chain broken at seq ${i}: hash mismatch (tampered or corrupted)`;
-    }
-    prev = hash;
   }
+  return null;
+}
+
+export function bundleShapeProblem(bundle: ReplayBundle): string | null {
+  const metaProblem = metaShapeProblem(bundle.meta);
+  if (metaProblem) return metaProblem;
+  const meta = bundle.meta;
+  const eventsProblem = eventsShapeProblem(bundle.events, meta.runId, true);
+  if (eventsProblem) return eventsProblem;
   if (meta.eventCount !== bundle.events.length) {
     return `meta.eventCount ${meta.eventCount} does not match ${bundle.events.length} events`;
   }
-  if (meta.headHash !== prev) {
+  const head = bundle.events.length ? bundle.events[bundle.events.length - 1].hash : "genesis";
+  if (meta.headHash !== head) {
     return "meta.headHash does not match the bundle log head";
   }
   return null;
@@ -305,6 +329,14 @@ export class LedgerStore {
   }
 
   createRun(name: string, labels: Record<string, string> = {}, runId = newRunId()): RunMeta {
+    // Runtime shape, not just types: a JS caller (or a malformed MCP
+    // message upstream) must not be able to mint a run verify() would
+    // then refuse forever — the same shapes metaShapeProblem enforces.
+    if (typeof name !== "string") throw new Error("run name is not a string");
+    if (!isPlainObject(labels)
+      || !Object.values(labels).every((v) => typeof v === "string")) {
+      throw new Error("run labels is not an object of string values");
+    }
     const dir = this.runDir(runId);
     if (existsSync(dir)) throw new Error(`run already exists: ${runId}`);
     mkdirSync(dir, { recursive: true });
@@ -335,6 +367,7 @@ export class LedgerStore {
     const path = join(this.runDir(runId), "meta.json");
     if (!existsSync(path)) throw new Error(`run not found: ${runId}`);
     const meta = JSON.parse(readFileSync(path, "utf8")) as RunMeta;
+    if (!isPlainObject(meta)) throw new Error(`run ${runId} meta is not an object`);
     if ((meta.schemaVersion ?? 1) > 1) throw new Error(`unsupported ledger schemaVersion ${meta.schemaVersion} (this build reads <= 1)`);
     return meta;
   }
@@ -376,6 +409,18 @@ export class LedgerStore {
    * disk. The append is a single write of one line (the WAL unit).
    */
   append(runId: string, kind: EventKind, data: Record<string, unknown> = {}, tool?: string): LedgerEvent {
+    // Runtime shape (types are erased for JS callers, and the MCP proxy
+    // forwards client-supplied tool names): an unknown kind, non-object
+    // data or non-string tool written here would poison the run —
+    // verify/export/sign/fork would refuse it from then on, with the
+    // bad event already chained in. Refuse before anything is written.
+    if (typeof kind !== "string" || !EVENT_KINDS.has(kind)) {
+      throw new Error(`unknown event kind ${JSON.stringify(kind)}; refusing to append`);
+    }
+    if (!isPlainObject(data)) throw new Error("event data is not an object; refusing to append");
+    if (tool !== undefined && typeof tool !== "string") {
+      throw new Error("event tool is not a string; refusing to append");
+    }
     return this.withRunLock(runId, () => this.appendLocked(runId, kind, data, tool));
   }
 
@@ -456,10 +501,40 @@ export class LedgerStore {
   }
 
   /** Recompute the whole hash chain. Returns the first bad seq, if any. */
+  /**
+   * Verify a run in the store: hash chain, meta/log agreement, the same
+   * meta/event shape bundle import and attestation enforce, and the
+   * redaction record. Shape matters here because verify is the gate for
+   * export, archive (whose `--remove` deletes the live copy), signing,
+   * oracle, simulate, OTLP and the index: previously it checked only
+   * the chain, so a re-chained run with an unknown event kind,
+   * non-object `data`, or a bogus status/labels verified "ok", was
+   * signable, and archived+removed into a bundle restore then refused
+   * (reproduced). One definition of well-formed, shared with bundles.
+   * Throws only when the run does not exist (or its id is invalid);
+   * a malformed run is a verdict (`ok: false`), never an exception.
+   */
   verify(runId: string): { ok: boolean; events: number; badSeq?: number; reason?: string } {
-    const events = this.readEvents(runId);
+    assertValidLedgerId(runId, "run");
+    let meta: RunMeta;
+    try {
+      meta = this.readMeta(runId);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("run not found")) throw err;
+      return { ok: false, events: 0, reason: err instanceof Error ? err.message : String(err) };
+    }
+    let events: LedgerEvent[];
+    try {
+      events = this.readEvents(runId);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("run not found")) throw err;
+      return { ok: false, events: 0, reason: err instanceof Error ? err.message : String(err) };
+    }
     let prev = "genesis";
     for (const [i, e] of events.entries()) {
+      if (!isPlainObject(e)) {
+        return { ok: false, events: events.length, badSeq: i, reason: `events[${i}] is not an object` };
+      }
       if (e.seq !== i) return { ok: false, events: events.length, badSeq: e.seq, reason: `seq mismatch at position ${i} (reordered, duplicated or dropped events)` };
       if (e.runId !== runId) return { ok: false, events: events.length, badSeq: e.seq, reason: "event runId does not match the run" };
       if (e.prevHash !== prev) return { ok: false, events: events.length, badSeq: e.seq, reason: "prevHash mismatch" };
@@ -467,9 +542,14 @@ export class LedgerStore {
       if (eventHash(rest) !== hash) return { ok: false, events: events.length, badSeq: e.seq, reason: "hash mismatch (tampered or corrupted)" };
       prev = hash;
     }
-    const meta = this.readMeta(runId);
     if (meta.headHash !== prev) return { ok: false, events: events.length, reason: "meta headHash does not match log head" };
     if (meta.eventCount !== events.length) return { ok: false, events: events.length, reason: "meta eventCount does not match log length" };
+    if (meta.runId !== runId) {
+      return { ok: false, events: events.length,
+        reason: `meta.runId ${JSON.stringify(meta.runId)} does not match the run directory` };
+    }
+    const shape = metaShapeProblem(meta) ?? eventsShapeProblem(events, runId, false);
+    if (shape) return { ok: false, events: events.length, reason: shape };
     const redaction = checkRedactionConsistency(meta, events);
     if (redaction.error) return { ok: false, events: events.length, reason: redaction.error };
     return { ok: true, events: events.length };
@@ -602,6 +682,16 @@ export class LedgerStore {
       return refuse(`meta.headHash does not match the log at seq ${meta.eventCount - 1} ` +
         `(meta points at a different chain) — refusing`, events.length);
     }
+    // Shape too, before anything is written: recovery repairs crash
+    // shapes only, so a malformed meta/event (unknown kind, non-object
+    // data, bogus status — none of which a torn append produces) is
+    // refused here rather than truncated/advanced into a run verify()
+    // then rejects with the repair already applied.
+    if (meta.runId !== runId) {
+      return refuse(`meta.runId ${JSON.stringify(meta.runId)} does not match the run directory — refusing`, events.length);
+    }
+    const shape = metaShapeProblem(meta) ?? eventsShapeProblem(events, runId, false);
+    if (shape) return refuse(`${shape} — not crash damage; refusing`, events.length);
     const redaction = checkRedactionConsistency(meta, events);
     if (redaction.error) return refuse(redaction.error, events.length);
 
@@ -740,6 +830,25 @@ export class LedgerStore {
   }
 
   fork(runId: string, atSeq?: number, name?: string, opts: ForkOptions = {}): RunMeta {
+    if (name !== undefined && typeof name !== "string") {
+      throw new Error("fork name is not a string");
+    }
+    // Fork re-chains the copied prefix under the child id, so without
+    // this gate it laundered a tampered or malformed parent into a
+    // freshly verified child (reproduced: hash-mismatched parent forked
+    // fine, child verified ok and exported/imported cleanly) — the
+    // exact hole bundle import closed, left open here and in the
+    // console's fork endpoint. Every other consumer of a run (export,
+    // sign, archive, oracle, simulate, OTLP, index) verifies first;
+    // fork now does too, before any snapshot check, materialisation or
+    // child creation. A crash-shaped parent goes through `recover`
+    // first, like append.
+    const check = this.verify(runId);
+    if (!check.ok) {
+      throw new Error(
+        `refusing to fork unverified run ${runId}: ${check.reason ?? "verification failed"} ` +
+        `(no fork created; repair with \`agent-ledger recover ${runId} --dry-run\` if this is crash damage)`);
+    }
     const parent = this.readMeta(runId);
     // The child inherits the parent's redaction profile (its copied prefix
     // was hidden under those rules). Validate before any side effect: a
@@ -818,6 +927,10 @@ export class LedgerStore {
     // which decideApproval later turns into a run directory.
     assertValidLedgerId(req.id, "approval");
     assertValidLedgerId(req.runId, "run");
+    if (typeof req.tool !== "string" || !isPlainObject(req.args)
+      || typeof req.reason !== "string") {
+      throw new Error("approval tool/reason must be strings and args an object");
+    }
     // Redact under the approval's run profile when that run exists (its
     // meta is re-validated — tampering throws, fail-closed); otherwise
     // this store's profile, else the default.
@@ -858,7 +971,7 @@ export class LedgerStore {
     // A hand-crafted approval file could carry a traversal runId;
     // treat it like a missing run (decision stands, nothing appended)
     // instead of letting runDir throw after the decision was written.
-    if (isValidLedgerId(req.runId)
+    if (isValidLedgerId(req.runId) && typeof req.tool === "string"
       && existsSync(join(this.runDir(req.runId), "meta.json"))) {
       this.append(req.runId, granted ? "approval.granted" : "approval.denied",
         { approvalId: id, decidedBy }, req.tool);

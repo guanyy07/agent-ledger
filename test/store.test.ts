@@ -286,3 +286,73 @@ test("bundle import: broken source chain refused (not laundered by re-chaining),
   assert.equal(imported.runId, "run_legacy");
   assert.equal(s.verify("run_legacy").ok, true);
 });
+
+test("verify/fork: tampered or malformed parent is not laundered into a verified child", () => {
+  const s = fresh();
+  const r = s.createRun("a");
+  s.append(r.runId, "tool.call", { args: { path: "x" } }, "read_file");
+  s.append(r.runId, "run.finished", { ok: true });
+  const eventsPath = join(s.root, "runs", r.runId, "events.jsonl");
+  // Tampered data, hash left stale: verify fails, and fork (which
+  // re-chains the prefix under the child id) must refuse instead of
+  // minting a clean child carrying the tampered payload.
+  writeFileSync(eventsPath, readFileSync(eventsPath, "utf8").replace('"x"', '"TAMPERED"'));
+  assert.equal(s.verify(r.runId).ok, false);
+  assert.throws(() => s.fork(r.runId), /refusing to fork unverified run/);
+  assert.equal(s.listRuns().length, 1, "no child created");
+
+  // Re-chained but malformed (unknown kind, non-object data, bogus
+  // status/labels): the chain is sound, so chain-only verify used to
+  // say ok, export/sign/archive accepted it, and only bundle import
+  // refused — after archive --remove had deleted the live copy.
+  const s2 = fresh();
+  const r2 = s2.createRun("b");
+  s2.append(r2.runId, "note", { text: "hi" });
+  s2.append(r2.runId, "run.finished", { ok: true });
+  const dir2 = join(s2.root, "runs", r2.runId);
+  const events = s2.readEvents(r2.runId) as unknown as Array<Record<string, unknown>>;
+  events[1].kind = "evil.kind";
+  events[1].data = "not-an-object";
+  let prev = "genesis";
+  for (const e of events) {
+    e.prevHash = prev;
+    const { hash: _h, ...rest } = e;
+    e.hash = eventHash(rest as never);
+    prev = e.hash as string;
+  }
+  writeFileSync(join(dir2, "events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const meta = s2.readMeta(r2.runId) as unknown as Record<string, unknown>;
+  meta.headHash = prev;
+  meta.status = "bogus-status";
+  meta.labels = { n: 42 };
+  writeFileSync(join(dir2, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+  const v = s2.verify(r2.runId);
+  assert.equal(v.ok, false);
+  assert.match(v.reason ?? "", /meta\.status/);
+  assert.throws(() => s2.fork(r2.runId), /refusing to fork unverified run/);
+  assert.throws(() => s2.exportBundle(r2.runId), /refusing to export unverified run/);
+  assert.throws(() => s2.archiveRun(r2.runId, { remove: true, force: true }), /unverified/);
+  assert.equal(existsSync(dir2), true, "live run kept when archive refuses");
+  assert.equal(s2.listRuns().length, 1, "no child created");
+
+  // A null event line is a verdict, not a TypeError out of verify.
+  const s3 = fresh();
+  const r3 = s3.createRun("c");
+  writeFileSync(join(s3.root, "runs", r3.runId, "events.jsonl"), "null\n");
+  const v3 = s3.verify(r3.runId);
+  assert.equal(v3.ok, false);
+  assert.match(v3.reason ?? "", /events\[0\] is not an object/);
+});
+
+test("append/createRun: runtime shape validation refuses to poison a run", () => {
+  const s = fresh();
+  const r = s.createRun("a");
+  const before = s.readMeta(r.runId).eventCount;
+  assert.throws(() => s.append(r.runId, "evil.kind" as never, {}), /unknown event kind/);
+  assert.throws(() => s.append(r.runId, "note", "nope" as never), /data is not an object/);
+  assert.throws(() => s.append(r.runId, "note", {}, 42 as never), /tool is not a string/);
+  assert.throws(() => s.createRun(42 as never), /name is not a string/);
+  assert.throws(() => s.createRun("x", { n: 42 } as never), /labels is not an object of string values/);
+  assert.equal(s.readMeta(r.runId).eventCount, before, "nothing appended");
+  assert.equal(s.verify(r.runId).ok, true);
+});

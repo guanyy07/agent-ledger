@@ -1,6 +1,28 @@
 # Changelog
 
 ## [Unreleased]
+- In-store verify/fork alignment (security/data integrity): `verify()`
+  now enforces the same meta/event shape as bundle import and
+  attestation (via the shared shape check), and `fork()` verifies the
+  parent before copying anything. Previously verify checked only the
+  hash chain and fork checked nothing, so a tampered parent forked
+  into a freshly verified child carrying the tampered payload, and a
+  re-chained run with an unknown event kind, non-object `data`, or a
+  bogus status/labels verified "ok", was signable via `signRun`, and
+  `archive --remove` deleted the live copy into a bundle restore then
+  refused (all reproduced before the fix). Export, archive, signing,
+  oracle, simulate, OTLP and the index inherit the stricter verify;
+  `recover` refuses malformed (non-crash-shaped) meta/events before
+  writing; a null event line or non-object meta is now an `ok: false`
+  verdict instead of a thrown TypeError. Creation entry points validate
+  runtime shape too — `append` (kind/data/tool), `createRun`
+  (name/labels), `createApproval` (tool/args/reason) — so a JS caller
+  or malformed MCP message cannot mint a run verify then refuses
+  forever; the proxy answers malformed `tools/call` params with
+  `-32602`, and batched/non-object/non-JSON client messages are no
+  longer forwarded unexamined past the policy layer. Forking a
+  crash-shaped parent now requires `recover` first, like append.
+  Tests 168 → 171.
 - Bundle integrity alignment (security): `verifyBundleIntegrity` (the
   gate for `signBundle` and attestation verification against a bundle)
   now runs the same shape/seq/chain/meta validation as bundle import,
