@@ -1,6 +1,18 @@
 # Changelog
 
 ## [Unreleased]
+- MCP proxy: client chunks are now handled strictly in arrival order
+  (correctness). Each chunk used to be processed concurrently, so a
+  message arriving while an earlier `require_approval` call was still
+  waiting overtook it — an allowed `read_file` sent after an
+  approval-gated `write_file` was forwarded to and executed by the
+  server before the write was approved, inverting the order the
+  client sent them in (reproduced). Chunk handling is serialised on a
+  promise queue; the price is head-of-line blocking while an approval
+  is pending, inherent to preserving order when approval gates
+  forwarding. A chunk whose handling throws is logged to stderr and
+  dropped instead of crashing the proxy as an unhandled rejection.
+  Tests 188 → 189.
 - Materialise: the overlap check now resolves symlinks (security).
   The target was compared lexically (`resolve()`) against the
   realpath'd repo root, so a symlinked parent pointing into the repo

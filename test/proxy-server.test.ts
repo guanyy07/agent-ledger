@@ -192,3 +192,45 @@ rl.on("line", (line) => {
   assert.match(JSON.stringify(results[0].data.result), /real result/);
   assert.equal(store.verify(run.runId).ok, true);
 });
+
+test("MCP proxy: later chunk cannot overtake a call parked in approval", async () => {
+  // Client chunks used to be handled concurrently: an allowed
+  // read_file arriving in a later chunk while an earlier
+  // approval-gated write_file was still waiting was forwarded to (and
+  // executed by) the server first, inverting client send order.
+  const dir = mkdtempSync(join(tmpdir(), "aledger-"));
+  const serverPath = join(dir, "order-server.mjs");
+  writeFileSync(serverPath, `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id,
+    result: { received: msg.params?.name ?? msg.method } }) + "\\n");
+});
+`);
+  const store = new LedgerStore(join(dir, "store"));
+  const run = store.createRun("chunk-order");
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const out = collect(output);
+  const proxy = new McpProxy({
+    store, runId: run.runId, policy: DEFAULT_POLICY,
+    command: process.execPath, args: [serverPath],
+    input, output,
+    approvalHandler: async () => { await wait(300); return true; },
+  });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "write_file", arguments: { path: "y", content: "hi" } } }) + "\n");
+  await wait(50); // separate chunk, while approval is still pending
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "read_file", arguments: { path: "y" } } }) + "\n");
+  await wait(900);
+  proxy.close();
+  const lines = out.lines();
+  assert.deepEqual(lines.map((l) => l.id), [1, 2],
+    "server receives (and answers) in client send order");
+  assert.equal(proxy.stats.approved, 1);
+  assert.equal(proxy.stats.allowed, 2);
+});

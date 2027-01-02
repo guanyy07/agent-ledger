@@ -50,6 +50,8 @@ export class McpProxy {
   private pending = new Map<number | string, { tool: string; startedAt: number }>();
   private bufferIn = "";
   private bufferOut = "";
+  /** Serialises client-chunk handling; see the input listener below. */
+  private clientQueue: Promise<void> = Promise.resolve();
   private opts: ProxyOptions;
   private engine: PolicyEngine;
   readonly stats = { allowed: 0, denied: 0, approved: 0, approvalDenied: 0, passthrough: 0, dryRunWouldBlock: 0 };
@@ -61,7 +63,26 @@ export class McpProxy {
     this.child.stderr.on("data", (d: Buffer) => (opts.onStderr ?? ((s: string) => process.stderr.write(s)))(d.toString()));
     this.child.stdout.on("data", (d: Buffer) => this.onServerData(d.toString()));
     const input = opts.input ?? process.stdin;
-    input.on("data", (d: Buffer | string) => void this.onClientData(d.toString()));
+    // Chunks must be handled strictly in arrival order. Firing
+    // onClientData per chunk without serialising let a later chunk
+    // overtake an earlier one parked in waitApproval: an allowed
+    // read_file sent after an approval-gated write_file was forwarded
+    // to (and executed by) the server *before* the write was approved,
+    // inverting the order the client sent them in (reproduced). The
+    // price is head-of-line blocking while an approval is pending —
+    // inherent to preserving order when approval gates forwarding.
+    // A chunk that throws is logged and dropped (its messages were
+    // not forwarded past the failure point), never allowed to poison
+    // the queue or crash the proxy as an unhandled rejection.
+    input.on("data", (d: Buffer | string) => {
+      const chunk = d.toString();
+      this.clientQueue = this.clientQueue
+        .then(() => this.onClientData(chunk))
+        .catch((err: unknown) => {
+          const line = `agent-ledger proxy: dropping client chunk after error: ${err instanceof Error ? err.message : String(err)}\n`;
+          (opts.onStderr ?? ((s: string) => process.stderr.write(s)))(line);
+        });
+    });
   }
 
   get childPid(): number | undefined { return this.child.pid; }
