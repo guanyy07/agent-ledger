@@ -845,6 +845,16 @@ export class LedgerStore {
     if (name !== undefined && typeof name !== "string") {
       throw new Error("fork name is not a string");
     }
+    // atSeq lands in the child's meta.forkedAtSeq, which verify()
+    // requires to be an integer — but the range check below only
+    // compares, so a fractional atSeq (CLI `--at 1.5`, console POST
+    // body) minted a child that could never verify, export or fork,
+    // and NaN (CLI `--at abc`) passed every comparison, sliced an
+    // empty prefix and left a half-created orphan run. Refuse
+    // non-integers before anything is read or written.
+    if (atSeq !== undefined && !Number.isInteger(atSeq)) {
+      throw new Error(`fork atSeq must be an integer seq, got ${String(atSeq)}`);
+    }
     // Fork re-chains the copied prefix under the child id, so without
     // this gate it laundered a tampered or malformed parent into a
     // freshly verified child (reproduced: hash-mismatched parent forked

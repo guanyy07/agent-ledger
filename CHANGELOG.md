@@ -1,6 +1,13 @@
 # Changelog
 
 ## [Unreleased]
+- `fork` refuses a non-integer `atSeq`: the range check only compared,
+  so a fractional seq (CLI `--at 1.5`, console POST body) minted a
+  child whose `meta.forkedAtSeq` failed `verify()` forever (never
+  exportable or forkable), and `NaN` (CLI `--at abc`) passed every
+  comparison, sliced an empty prefix, and left a half-created orphan
+  run. Non-integer `atSeq` now throws before anything is written.
+  Tests 179 → 180.
 - Approval decisions are exactly-once across processes (security): the
   approval queue is shared by design — proxy creates/polls, console and
   CLI decide, and the proxy's own timeout decides too — but

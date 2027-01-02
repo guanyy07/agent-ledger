@@ -57,6 +57,24 @@ test("fork copies prefix, re-chains, records provenance, then diverges", () => {
   assert.throws(() => s.fork(r.runId, 99), /out of range/);
 });
 
+test("fork refuses a non-integer atSeq instead of minting an unverifiable child", () => {
+  const s = fresh();
+  const r = s.createRun("a");
+  s.append(r.runId, "note", { text: "hi" });
+  // Reachable from the CLI (`fork <id> --at abc` -> Number("abc") is NaN,
+  // `--at 1.5` is fractional) and the console POST body. 1.5 used to
+  // create a child whose meta.forkedAtSeq failed verify() forever; NaN
+  // slipped past the range check (all comparisons false), sliced an
+  // empty prefix, and left a half-created orphan run behind.
+  for (const at of [1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => s.fork(r.runId, at), /integer/);
+  }
+  assert.throws(
+    () => s.fork(r.runId, "1" as unknown as number), /integer/);
+  assert.equal(s.listRuns().length, 1, "no child run was created");
+  assert.equal(s.verify(r.runId).ok, true);
+});
+
 test("approval queue lifecycle", () => {
   const s = fresh();
   const r = s.createRun("a");
