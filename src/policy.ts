@@ -10,7 +10,8 @@ import type { ArgMatcher, Policy, PolicyVerdict } from "./types.js";
 const WRITE_HINT = /(write|delete|remove|create|update|send|post|put|patch|exec|run|shell|move|rename|upload|publish|pay|transfer)/i;
 
 export function isWriteTool(tool: string, policy?: Policy): boolean {
-  if (policy?.writeTools?.includes(tool)) return true;
+  // Array check matters: a string writeTools would substring-match.
+  if (Array.isArray(policy?.writeTools) && policy.writeTools.includes(tool)) return true;
   return WRITE_HINT.test(tool);
 }
 
@@ -55,7 +56,12 @@ export function matchArg(args: Record<string, unknown>, m: ArgMatcher): boolean 
 
 function verdict(policy: Policy, tool: string, decision: PolicyVerdict["decision"], ruleIndex: number, reason: string): PolicyVerdict {
   const base: PolicyVerdict = { decision, ruleIndex, reason, isWrite: isWriteTool(tool, policy) };
-  if (policy.dryRun) {
+  // Only the literal boolean true disables enforcement: a truthy
+  // non-boolean ("false", 1) from an unvalidated JS policy object must
+  // not silently turn every verdict into allow. parsePolicy rejects
+  // such policies outright; this keeps the enforcement point fail-closed
+  // even for callers who bypass the parser.
+  if (policy.dryRun === true) {
     return { ...base, decision: "allow", wouldDecision: decision, dryRun: true, reason: `[dry-run] would ${decision}: ${reason}` };
   }
   return base;
@@ -107,26 +113,79 @@ export class PolicyEngine {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function checkRateLimit(limit: unknown, where: string): void {
+  if (!isPlainObject(limit)
+    || !Number.isInteger(limit.max) || (limit.max as number) <= 0
+    || typeof limit.windowMs !== "number"
+    || !Number.isFinite(limit.windowMs) || limit.windowMs <= 0) {
+    throw new Error(`${where} rateLimit needs a positive integer max and positive windowMs`);
+  }
+}
+
+/**
+ * Parse + validate a policy file. Every field's type is checked, not
+ * just decisions and regexes: malformed types used to fail *open* —
+ * `dryRun: "false"` (truthy string) disabled enforcement entirely, and
+ * a non-string `argContains`/`argPattern`/`contains` or a string
+ * `exists` made a deny rule silently never match, dropping the call
+ * through to the default (all reproduced before this check). A policy
+ * that cannot be read exactly as written is refused, never guessed at.
+ */
 export function parsePolicy(json: string): Policy {
   const raw = JSON.parse(json) as Policy;
-  if (!raw || !Array.isArray(raw.rules)) throw new Error("policy must be an object with a rules array");
+  if (!isPlainObject(raw) || !Array.isArray(raw.rules)) {
+    throw new Error("policy must be an object with a rules array");
+  }
   const valid = new Set(["allow", "deny", "require_approval"]);
   if (raw.default !== undefined && !valid.has(raw.default)) throw new Error(`invalid default decision: ${raw.default}`);
+  if (raw.dryRun !== undefined && typeof raw.dryRun !== "boolean") {
+    throw new Error(`policy dryRun must be a boolean, got ${JSON.stringify(raw.dryRun)}`);
+  }
+  if (raw.writeTools !== undefined
+    && (!Array.isArray(raw.writeTools)
+      || !raw.writeTools.every((t) => typeof t === "string"))) {
+    throw new Error("policy writeTools must be an array of tool-name strings");
+  }
   raw.rules.forEach((r, i) => {
+    if (!isPlainObject(r)) throw new Error(`rule #${i}: must be an object`);
     if (typeof r.tool !== "string" || !r.tool) throw new Error(`rule #${i}: tool is required`);
     if (!valid.has(r.decision)) throw new Error(`rule #${i}: invalid decision ${r.decision}`);
-    if (r.argPattern !== undefined) new RegExp(r.argPattern); // validate early
+    if (r.argContains !== undefined && typeof r.argContains !== "string") {
+      throw new Error(`rule #${i}: argContains must be a string`);
+    }
+    if (r.argPattern !== undefined) {
+      if (typeof r.argPattern !== "string") throw new Error(`rule #${i}: argPattern must be a string`);
+      new RegExp(r.argPattern); // validate early
+    }
+    if (r.argMatchers !== undefined && !Array.isArray(r.argMatchers)) {
+      throw new Error(`rule #${i}: argMatchers must be an array`);
+    }
     for (const m of r.argMatchers ?? []) {
-      if (!m.path?.startsWith("$")) throw new Error(`rule #${i}: argMatcher path must start with $`);
-      if (m.pattern !== undefined) new RegExp(m.pattern);
+      if (!isPlainObject(m)) throw new Error(`rule #${i}: argMatcher must be an object`);
+      if (typeof m.path !== "string" || !m.path.startsWith("$")) {
+        throw new Error(`rule #${i}: argMatcher path must start with $`);
+      }
+      if (m.contains !== undefined && typeof m.contains !== "string") {
+        throw new Error(`rule #${i}: argMatcher contains must be a string`);
+      }
+      if (m.pattern !== undefined) {
+        if (typeof m.pattern !== "string") throw new Error(`rule #${i}: argMatcher pattern must be a string`);
+        new RegExp(m.pattern);
+      }
+      if (m.exists !== undefined && typeof m.exists !== "boolean") {
+        throw new Error(`rule #${i}: argMatcher exists must be a boolean`);
+      }
     }
-    if (r.rateLimit && (!(r.rateLimit.max > 0) || !(r.rateLimit.windowMs > 0))) {
-      throw new Error(`rule #${i}: rateLimit needs positive max and windowMs`);
+    if (r.reason !== undefined && typeof r.reason !== "string") {
+      throw new Error(`rule #${i}: reason must be a string`);
     }
+    if (r.rateLimit !== undefined) checkRateLimit(r.rateLimit, `rule #${i}:`);
   });
-  if (raw.rateLimit && (!(raw.rateLimit.max > 0) || !(raw.rateLimit.windowMs > 0))) {
-    throw new Error("policy rateLimit needs positive max and windowMs");
-  }
+  if (raw.rateLimit !== undefined) checkRateLimit(raw.rateLimit, "policy");
   return raw;
 }
 

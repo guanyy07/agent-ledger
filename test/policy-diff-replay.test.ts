@@ -25,6 +25,45 @@ test("policy: allow / deny / require_approval / default / arg matching", () => {
   assert.equal(globMatch("read_*", "write_file"), false);
 });
 
+test("policy: malformed field types fail closed instead of widening the gate", () => {
+  // A truthy non-boolean dryRun ("false", 1) used to parse fine and turn
+  // every verdict into allow — enforcement silently off. Same class:
+  // non-string argContains/argPattern/contains and a string `exists`
+  // made deny rules never match, so calls fell through to the default.
+  const malformed: Array<[string, RegExp]> = [
+    ['{"default":"deny","dryRun":"false","rules":[]}', /dryRun/],
+    ['{"default":"deny","dryRun":1,"rules":[]}', /dryRun/],
+    ['{"default":"allow","rules":[{"tool":"write_file","decision":"deny","argContains":{}}]}', /argContains/],
+    ['{"default":"allow","rules":[{"tool":"write_file","decision":"deny","argPattern":null}]}', /argPattern/],
+    ['{"default":"allow","rules":[{"tool":"write_file","decision":"deny","argMatchers":[{"path":"$.path","contains":{}}]}]}', /contains/],
+    ['{"default":"allow","rules":[{"tool":"write_file","decision":"deny","argMatchers":[{"path":"$.path","pattern":42}]}]}', /pattern/],
+    ['{"default":"allow","rules":[{"tool":"write_file","decision":"deny","argMatchers":[{"path":"$.path","exists":"false"}]}]}', /exists/],
+    ['{"default":"allow","rules":[{"tool":"write_file","decision":"deny","argMatchers":"$.path"}]}', /argMatchers/],
+    ['{"default":"allow","writeTools":"shell_exec","rules":[]}', /writeTools/],
+    ['{"default":"allow","writeTools":[42],"rules":[]}', /writeTools/],
+    ['{"default":"allow","rules":[],"rateLimit":{"max":"5","windowMs":1000}}', /rateLimit/],
+    ['{"default":"allow","rules":[{"tool":"x","decision":"allow","rateLimit":{"max":2.5,"windowMs":1000}}]}', /rateLimit/],
+    ['{"default":"allow","rules":[{"tool":"x","decision":"allow","reason":42}]}', /reason/],
+    ['{"rules":[null]}', /rule #0/],
+    ['{"rules":[{"tool":"x","decision":"deny","argMatchers":[null]}]}', /argMatcher/],
+  ];
+  for (const [json, pattern] of malformed) {
+    assert.throws(() => parsePolicy(json), pattern, json);
+  }
+  // Well-typed policies still parse and enforce exactly as before.
+  const p = parsePolicy(JSON.stringify({
+    default: "deny", dryRun: false, writeTools: ["deploy"],
+    rules: [{ tool: "write_file", decision: "deny", argContains: ".env",
+      argMatchers: [{ path: "$.path", exists: true, contains: ".env" }],
+      rateLimit: { max: 5, windowMs: 1000 }, reason: "no env writes" }],
+  }));
+  assert.equal(evaluatePolicy(p, "write_file", { path: ".env" }).decision, "deny");
+  assert.equal(evaluatePolicy(p, "read_file").decision, "deny"); // default, not dry-run allow
+  const dry = parsePolicy('{"default":"deny","dryRun":true,"rules":[]}');
+  assert.equal(evaluatePolicy(dry, "shell_exec").decision, "allow");
+  assert.equal(evaluatePolicy(dry, "shell_exec").wouldDecision, "deny");
+});
+
 function runWith(store: LedgerStore, name: string, steps: Array<[string, Record<string, unknown>, unknown]>): string {
   const r = store.createRun(name);
   for (const [tool, args, result] of steps) {

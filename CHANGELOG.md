@@ -1,6 +1,25 @@
 # Changelog
 
 ## [Unreleased]
+- Policy parsing fail-closed (security): `parsePolicy` now validates
+  every field's type, not just decisions and regexes. Previously
+  malformed types failed open (all reproduced before the fix):
+  `dryRun: "false"` (a truthy string) or `dryRun: 1` parsed fine and
+  silently disabled enforcement — every verdict became allow — and a
+  non-string `argContains`/`argPattern`/`contains` or a string
+  `exists` made a deny rule never match, dropping the call through to
+  the default. `dryRun`/`exists` must be booleans, `argContains`/
+  `argPattern`/`contains`/`pattern`/`reason` strings, `argMatchers` an
+  array of matcher objects, `writeTools` an array of strings (a string
+  substring-matched in `isWriteTool`), and rate limits a positive
+  integer `max` with positive `windowMs` (string/fractional limits
+  were coerced). A null rule/matcher is now a clean policy error
+  instead of a TypeError. This hardens every path that loads a policy
+  through the parser — CLI/proxy `--policy`, simulate's candidate
+  validation, and bundle-policy integrity in attestation — and the
+  enforcement point itself now only honours the literal
+  `dryRun: true`, so an unvalidated JS policy object cannot widen the
+  gate either. Tests 171 → 172.
 - In-store verify/fork alignment (security/data integrity): `verify()`
   now enforces the same meta/event shape as bundle import and
   attestation (via the shared shape check), and `fork()` verifies the
