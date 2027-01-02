@@ -4,14 +4,14 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LedgerStore } from "../src/store.js";
-import { canonical } from "../src/hash.js";
+import { LedgerStore, eventHash } from "../src/store.js";
+import { canonical, hashValue } from "../src/hash.js";
 import {
   addTrustedKey, attachAttestation, emptyTrustStore, generateKeyFiles,
   keyIdForPublicKey, loadPrivateKey, loadTrustStore, parseAttestation,
   parseTrustStore, policyHash, removeTrustedKey, resolveKeyId, revokeKey,
   saveTrustStore, shortKeyId, signBundle, signRun, trustStatus,
-  verifyAttestationAgainstBundle, verifyBundleAttestations, verifyRunAttestation,
+  verifyAttestationAgainstBundle, verifyBundleAttestations, verifyBundleIntegrity, verifyRunAttestation,
   type Attestation, type TrustStore,
 } from "../src/attest.js";
 import type { Policy } from "../src/types.js";
@@ -233,6 +233,80 @@ test("attest bundle: embedded attestation verifies offline; tampering fails clos
   assert.equal(verifyAttestationAgainstBundle(bundle, foreign, { trustStore: trusted }).status, "mismatch");
   // No embedded attestations = empty result, which callers must not read as ok.
   assert.deepEqual(verifyBundleAttestations(bundle, { trustStore: trusted }), []);
+});
+
+test("attest bundle integrity: shape/seq defects import refuses are not intact or signable", () => {
+  const { store, runId, privateKey, trusted } = setup();
+  const good = store.exportBundle(runId, POLICY);
+  const att = signBundle(good, privateKey);
+  assert.equal(verifyBundleIntegrity(good).ok, true);
+
+  // Re-chain + recompute bundleHash after each mutation, so only the
+  // shape defect remains — bundleHash is recomputable by anyone.
+  type Bundle = typeof good;
+  const recraft = (mutate: (b: Bundle) => void): Bundle => {
+    const b = JSON.parse(JSON.stringify(good)) as Bundle;
+    mutate(b);
+    let prev = "genesis";
+    for (const e of b.events) {
+      e.prevHash = prev;
+      const { hash: _hash, ...rest } = e;
+      e.hash = eventHash(rest);
+      prev = e.hash;
+    }
+    b.meta.headHash = prev;
+    b.meta.eventCount = b.events.length;
+    b.bundleHash = hashValue({ meta: b.meta, events: b.events });
+    return b;
+  };
+
+  // Seq gap: previously verified intact and signable, while import
+  // refused the same bundle.
+  const gap = recraft((b) => { b.events[1].seq = 5; });
+  assert.equal(verifyBundleIntegrity(gap).ok, false);
+  assert.match(verifyBundleIntegrity(gap).reasons.join(" "), /seq must be contiguous/);
+  assert.throws(() => signBundle(gap, privateKey), /refusing to sign bundle/);
+  assert.equal(verifyAttestationAgainstBundle(gap, att, { trustStore: trusted }).status, "mismatch");
+
+  // Meta stripped to the fields the old chain check read.
+  const bareMeta = recraft((b) => {
+    b.meta = { runId, eventCount: b.events.length, headHash: b.meta.headHash } as Bundle["meta"];
+  });
+  assert.equal(verifyBundleIntegrity(bareMeta).ok, false);
+  assert.match(verifyBundleIntegrity(bareMeta).reasons.join(" "), /meta\.name/);
+  assert.throws(() => signBundle(bareMeta, privateKey), /refusing to sign bundle/);
+
+  // Unknown event kind / non-object data.
+  const badKind = recraft((b) => {
+    (b.events[1] as { kind: string }).kind = "evil.kind";
+    (b.events[1] as { data: unknown }).data = "not-an-object";
+  });
+  assert.equal(verifyBundleIntegrity(badKind).ok, false);
+  assert.throws(() => signBundle(badKind, privateKey), /refusing to sign bundle/);
+
+  // Malformed embedded policy: a reason, not an exception, and the
+  // attestation verdict is mismatch rather than a throw.
+  const badPolicy = recraft((b) => { (b as { policy: unknown }).policy = { default: "maybe" }; });
+  assert.equal(verifyBundleIntegrity(badPolicy).ok, false);
+  assert.match(verifyBundleIntegrity(badPolicy).reasons.join(" "), /embedded policy is malformed/);
+  assert.equal(verifyAttestationAgainstBundle(badPolicy, att, { trustStore: trusted }).status, "mismatch");
+
+  // Structurally broken entries never throw out of verification.
+  const nullEvent = { ...good, events: [null] } as unknown as Bundle;
+  assert.equal(verifyBundleIntegrity(nullEvent).ok, false);
+  assert.equal(verifyAttestationAgainstBundle(nullEvent, att, { trustStore: trusted }).status, "mismatch");
+
+  // Compatibility: a legacy bundle (no schemaVersion, no redaction
+  // record/ref) with an unknown extra meta field still verifies and
+  // signs, exactly as it still imports.
+  const legacy = recraft((b) => {
+    delete (b.meta as { schemaVersion?: number }).schemaVersion;
+    delete (b.meta as { redaction?: unknown }).redaction;
+    delete (b.events[0].data as { redaction?: unknown }).redaction;
+    (b.meta as unknown as Record<string, unknown>).futureField = { nested: true };
+  });
+  assert.deepEqual(verifyBundleIntegrity(legacy), { ok: true, reasons: [] });
+  assert.equal(signBundle(legacy, privateKey).payload.runId, runId);
 });
 
 test("attest: canonical serialisation is order-independent and signing is deterministic", () => {

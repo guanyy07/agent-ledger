@@ -86,81 +86,91 @@ function isParseableTimestamp(value: unknown): value is string {
  * all before the run directory is touched. Unknown extra fields are
  * preserved (attested bundles carry them); legacy bundles without
  * `schemaVersion`/`redaction` still import.
+ *
+ * Shared with attestation (`verifyBundleIntegrity` in attest.ts): a
+ * bundle that import would refuse must not verify as intact or be
+ * signable either — one definition of a well-formed bundle, so the
+ * two checks cannot drift apart. Returns the first problem found, or
+ * null when the bundle is well-formed.
  */
-function validateBundleForImport(bundle: ReplayBundle): void {
-  const refuse = (why: string): Error =>
-    new Error(`refusing to import bundle: ${why}`);
+export function bundleShapeProblem(bundle: ReplayBundle): string | null {
   const meta: unknown = bundle.meta;
-  if (!isPlainObject(meta)) throw refuse("meta is not an object");
+  if (!isPlainObject(meta)) return "meta is not an object";
   if (typeof meta.runId !== "string" || meta.runId.length === 0) {
-    throw refuse("meta.runId is not a non-empty string");
+    return "meta.runId is not a non-empty string";
   }
   if (meta.schemaVersion !== undefined
     && (!Number.isInteger(meta.schemaVersion) || (meta.schemaVersion as number) < 0)) {
-    throw refuse(`meta.schemaVersion is ${JSON.stringify(meta.schemaVersion)}`);
+    return `meta.schemaVersion is ${JSON.stringify(meta.schemaVersion)}`;
   }
   if ((meta.schemaVersion as number | undefined ?? 1) > 1) {
-    throw refuse(`unsupported ledger schemaVersion ${meta.schemaVersion} (this build reads <= 1)`);
+    return `unsupported ledger schemaVersion ${meta.schemaVersion} (this build reads <= 1)`;
   }
-  if (typeof meta.name !== "string") throw refuse("meta.name is not a string");
+  if (typeof meta.name !== "string") return "meta.name is not a string";
   if (typeof meta.status !== "string" || !RUN_STATUSES.has(meta.status)) {
-    throw refuse(`meta.status is not a known run status: ${JSON.stringify(meta.status)}`);
+    return `meta.status is not a known run status: ${JSON.stringify(meta.status)}`;
   }
-  if (!isParseableTimestamp(meta.createdAt)) throw refuse("meta.createdAt is not a parseable timestamp");
-  if (!isParseableTimestamp(meta.updatedAt)) throw refuse("meta.updatedAt is not a parseable timestamp");
+  if (!isParseableTimestamp(meta.createdAt)) return "meta.createdAt is not a parseable timestamp";
+  if (!isParseableTimestamp(meta.updatedAt)) return "meta.updatedAt is not a parseable timestamp";
   if (!isPlainObject(meta.labels)
     || !Object.values(meta.labels).every((v) => typeof v === "string")) {
-    throw refuse("meta.labels is not an object of string values");
+    return "meta.labels is not an object of string values";
   }
   if (meta.parentRunId !== undefined && !isValidLedgerId(meta.parentRunId)) {
-    throw refuse(`meta.parentRunId is not a valid run id: ${JSON.stringify(meta.parentRunId)}`);
+    return `meta.parentRunId is not a valid run id: ${JSON.stringify(meta.parentRunId)}`;
   }
   if (meta.forkedAtSeq !== undefined
     && (!Number.isInteger(meta.forkedAtSeq) || (meta.forkedAtSeq as number) < 0)) {
-    throw refuse(`meta.forkedAtSeq is ${JSON.stringify(meta.forkedAtSeq)}`);
+    return `meta.forkedAtSeq is ${JSON.stringify(meta.forkedAtSeq)}`;
   }
   if (!Number.isInteger(meta.eventCount) || (meta.eventCount as number) < 0) {
-    throw refuse(`meta.eventCount is ${JSON.stringify(meta.eventCount)}`);
+    return `meta.eventCount is ${JSON.stringify(meta.eventCount)}`;
   }
   if (typeof meta.headHash !== "string" || meta.headHash.length === 0) {
-    throw refuse("meta.headHash is not a non-empty string");
+    return "meta.headHash is not a non-empty string";
   }
-  if (!Array.isArray(bundle.events)) throw refuse("events is not an array");
+  if (!Array.isArray(bundle.events)) return "events is not an array";
   let prev = "genesis";
   for (const [i, raw] of bundle.events.entries()) {
     const event: unknown = raw;
-    if (!isPlainObject(event)) throw refuse(`events[${i}] is not an object`);
+    if (!isPlainObject(event)) return `events[${i}] is not an object`;
     if (event.seq !== i) {
-      throw refuse(`events[${i}] has seq ${JSON.stringify(event.seq)} (seq must be contiguous from 0)`);
+      return `events[${i}] has seq ${JSON.stringify(event.seq)} (seq must be contiguous from 0)`;
     }
     if (event.runId !== meta.runId) {
-      throw refuse(`event seq ${i} belongs to a different run: ${JSON.stringify(event.runId)}`);
+      return `event seq ${i} belongs to a different run: ${JSON.stringify(event.runId)}`;
     }
     if (typeof event.kind !== "string" || !EVENT_KINDS.has(event.kind)) {
-      throw refuse(`event seq ${i} has unknown kind ${JSON.stringify(event.kind)}`);
+      return `event seq ${i} has unknown kind ${JSON.stringify(event.kind)}`;
     }
     if (!isParseableTimestamp(event.ts)) {
-      throw refuse(`event seq ${i} ts is not a parseable timestamp`);
+      return `event seq ${i} ts is not a parseable timestamp`;
     }
-    if (!isPlainObject(event.data)) throw refuse(`event seq ${i} data is not an object`);
+    if (!isPlainObject(event.data)) return `event seq ${i} data is not an object`;
     if (event.tool !== undefined && typeof event.tool !== "string") {
-      throw refuse(`event seq ${i} tool is not a string`);
+      return `event seq ${i} tool is not a string`;
     }
     if (event.prevHash !== prev) {
-      throw refuse(`hash chain broken at seq ${i}: prevHash mismatch`);
+      return `hash chain broken at seq ${i}: prevHash mismatch`;
     }
     const { hash, ...rest } = event;
     if (typeof hash !== "string" || eventHash(rest as Omit<LedgerEvent, "hash">) !== hash) {
-      throw refuse(`hash chain broken at seq ${i}: hash mismatch (tampered or corrupted)`);
+      return `hash chain broken at seq ${i}: hash mismatch (tampered or corrupted)`;
     }
     prev = hash;
   }
   if (meta.eventCount !== bundle.events.length) {
-    throw refuse(`meta.eventCount ${meta.eventCount} does not match ${bundle.events.length} events`);
+    return `meta.eventCount ${meta.eventCount} does not match ${bundle.events.length} events`;
   }
   if (meta.headHash !== prev) {
-    throw refuse("meta.headHash does not match the bundle log head");
+    return "meta.headHash does not match the bundle log head";
   }
+  return null;
+}
+
+function validateBundleForImport(bundle: ReplayBundle): void {
+  const problem = bundleShapeProblem(bundle);
+  if (problem) throw new Error(`refusing to import bundle: ${problem}`);
 }
 
 export interface ArchiveInfo {

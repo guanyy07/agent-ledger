@@ -10,7 +10,7 @@ import { dirname } from "node:path";
 import { canonical, hashValue } from "./hash.js";
 import { parsePolicy } from "./policy.js";
 import { checkRedactionConsistency } from "./redaction.js";
-import { eventHash, type LedgerStore } from "./store.js";
+import { bundleShapeProblem, type LedgerStore } from "./store.js";
 import type { LedgerEvent, Policy, ReplayBundle } from "./types.js";
 
 /**
@@ -355,34 +355,49 @@ export function signRun(
   );
 }
 
-/** Verify a bundle's integrity (format, bundleHash, chain, meta) — the
- *  precondition for signing it or trusting an attestation against it. */
+/**
+ * Verify a bundle's integrity (format, bundleHash, shape, chain, meta,
+ * embedded policy, redaction record) — the precondition for signing it
+ * or trusting an attestation against it. Never throws on a malformed
+ * bundle: it is untrusted input, so every defect is a reason, not an
+ * exception.
+ *
+ * Shape/chain/meta use the exact check import uses
+ * (`bundleShapeProblem`): previously this function re-implemented only
+ * the hash chain, so a re-chained bundle with a seq gap, an unknown
+ * event kind, non-object event `data`, or a meta missing
+ * name/status/labels verified "intact" and was signable — while import
+ * refused the same bundle. One definition of well-formed, shared.
+ * Legacy bundles without `schemaVersion`/`redaction` and unknown extra
+ * fields remain acceptable, exactly as on import.
+ */
 export function verifyBundleIntegrity(bundle: ReplayBundle): { ok: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (!bundle || typeof bundle !== "object") return { ok: false, reasons: ["bundle is not an object"] };
   if (bundle.format !== "agent-ledger/replay-bundle" || bundle.version !== 1) {
     return { ok: false, reasons: ["unsupported bundle format/version"] };
   }
-  if (!bundle.meta || !Array.isArray(bundle.events) || typeof bundle.bundleHash !== "string") {
-    return { ok: false, reasons: ["bundle is missing meta/events/bundleHash"] };
+  if (typeof bundle.bundleHash !== "string") {
+    return { ok: false, reasons: ["bundle is missing bundleHash"] };
   }
   if (hashValue({ meta: bundle.meta, events: bundle.events }) !== bundle.bundleHash) {
     reasons.push("bundle hash mismatch — bundle was modified after export");
   }
-  let prev = "genesis";
-  for (const e of bundle.events) {
-    if (e.runId !== bundle.meta.runId) { reasons.push(`event seq ${e.seq} belongs to a different run`); break; }
-    if (e.prevHash !== prev) { reasons.push(`hash chain broken at seq ${e.seq} (prevHash mismatch)`); break; }
-    const { hash, ...rest } = e;
-    if (eventHash(rest) !== hash) { reasons.push(`hash chain broken at seq ${e.seq} (hash mismatch)`); break; }
-    prev = hash;
+  const shape = bundleShapeProblem(bundle);
+  if (shape) reasons.push(shape);
+  if (bundle.policy !== undefined) {
+    try {
+      parsePolicy(JSON.stringify(bundle.policy));
+    } catch (err) {
+      reasons.push(`embedded policy is malformed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  if (bundle.meta.headHash !== prev) reasons.push("meta headHash does not match bundle log head");
-  if (bundle.meta.eventCount !== bundle.events.length) {
-    reasons.push("meta eventCount does not match bundle log length");
+  // Redaction consistency reads meta/events fields, so it only runs on
+  // a well-formed shape (a malformed bundle already failed above).
+  if (!shape) {
+    const redaction = checkRedactionConsistency(bundle.meta, bundle.events);
+    if (redaction.error) reasons.push(redaction.error);
   }
-  const redaction = checkRedactionConsistency(bundle.meta, bundle.events);
-  if (redaction.error) reasons.push(redaction.error);
   return { ok: reasons.length === 0, reasons };
 }
 
@@ -654,23 +669,44 @@ export function verifyAttestationAgainstBundle(
   bundle: ReplayBundle, attestation: unknown, opts: VerifyAttestationOptions = {},
 ): AttestationResult {
   const integrity = verifyBundleIntegrity(bundle);
-  if (!bundle?.meta || !Array.isArray(bundle?.events)) {
+  if (!isRecord(bundle?.meta) || !Array.isArray(bundle?.events)) {
     return { status: "mismatch", ok: false, warnings: [], reasons: integrity.reasons };
   }
+  // The bundle is untrusted: when its shape is malformed, integrity
+  // already carries the reason and the verdict will be mismatch — but
+  // building the target must not throw on the way there (null events,
+  // non-object data, malformed embedded policy). Read defensively;
+  // only well-formed events contribute policy/redaction state.
+  const events = bundle.events.filter(
+    (e): e is LedgerEvent => isRecord(e) && isRecord(e.data));
+  let embeddedPolicyHash: string | null = null;
+  if (bundle.policy) {
+    try { embeddedPolicyHash = policyHash(bundle.policy); } catch { /* integrity reason already recorded */ }
+  }
   let resolved: string | null;
-  if (opts.policy && bundle.policy && policyHash(opts.policy) !== policyHash(bundle.policy)) {
+  if (opts.policy && embeddedPolicyHash !== null && policyHash(opts.policy) !== embeddedPolicyHash) {
     resolved = policyHash(opts.policy); // differs from embedded: payload check decides
-  } else if (bundle.policy) {
-    resolved = policyHash(bundle.policy);
+  } else if (embeddedPolicyHash !== null) {
+    resolved = embeddedPolicyHash;
   } else {
-    resolved = resolvePolicyHash(bundle.events, opts.policy);
+    try {
+      resolved = resolvePolicyHash(events, opts.policy);
+    } catch (err) {
+      // A malformed policy recorded in the events is a defect of the
+      // bundle, reported as mismatch — not an exception to the caller.
+      resolved = null;
+      integrity.reasons.push(
+        `policy recorded in events is malformed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   return verifyCore(attestation, {
-    runId: bundle.meta.runId, headHash: bundle.meta.headHash, eventCount: bundle.events.length,
+    runId: typeof bundle.meta.runId === "string" ? bundle.meta.runId : "",
+    headHash: typeof bundle.meta.headHash === "string" ? bundle.meta.headHash : "",
+    eventCount: bundle.events.length,
     policyHash: resolved, policyKnown: resolved !== null,
     // Bundle integrity already includes the redaction consistency check;
     // the fingerprint itself is read from the (validated) record.
-    redactionFingerprint: recordedRedactionFingerprint(bundle.meta, bundle.events).fingerprint,
+    redactionFingerprint: recordedRedactionFingerprint(bundle.meta, events).fingerprint,
     integrityReasons: integrity.reasons,
   }, opts);
 }

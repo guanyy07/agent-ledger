@@ -1,6 +1,19 @@
 # Changelog
 
 ## [Unreleased]
+- Bundle integrity alignment (security): `verifyBundleIntegrity` (the
+  gate for `signBundle` and attestation verification against a bundle)
+  now runs the same shape/seq/chain/meta validation as bundle import,
+  via one shared check. Previously it re-implemented only the hash
+  chain, so a re-chained bundle with a seq gap, an unknown event kind,
+  non-object event `data`, or a meta missing name/status/labels
+  verified "intact" and was signable — while import refused the same
+  bundle (all reproduced before the fix). A malformed embedded policy
+  is now an integrity reason, and structurally broken bundles (e.g. a
+  null event) yield `mismatch` instead of throwing out of
+  verification. Legacy bundles (no `schemaVersion`/`redaction`) and
+  unknown extra fields remain acceptable, exactly as on import.
+  Tests 167 → 168.
 - Bundle import validation (security/data integrity): `importBundle`
   now validates the bundle's shape and source hash chain before
   writing anything. Previously only `bundleHash` (recomputable by
