@@ -15,9 +15,14 @@ export function isWriteTool(tool: string, policy?: Policy): boolean {
   return WRITE_HINT.test(tool);
 }
 
-/** Glob where `*` matches any run of characters. Everything else is literal. */
+/**
+ * Glob where `*` matches any run of characters. Everything else is literal.
+ * `[\s\S]*`, not `.*`: dot excludes line terminators, so a tool name
+ * containing "\n" (e.g. "x\nshell") slipped past a `*shell*` deny rule
+ * and fell through to the default decision.
+ */
 export function globMatch(pattern: string, value: string): boolean {
-  const re = new RegExp("^" + pattern.split("*").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
+  const re = new RegExp("^" + pattern.split("*").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s\\S]*") + "$");
   return re.test(value);
 }
 
