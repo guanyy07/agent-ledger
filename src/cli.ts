@@ -135,7 +135,9 @@ Usage:
   agent-ledger trust revoke <keyId|prefix> [--reason text] [--trust file]
   agent-ledger trust revoke --public-key <file> [--reason text] [--trust file]
   agent-ledger proxy [--policy file] [--name X] [--redaction-profile file] -- <mcp server command...>
-  agent-ledger serve [--port 4317]       local web console (127.0.0.1)
+  agent-ledger serve [--port 4317] [--allow-host name[,name...]]
+                     local web console (127.0.0.1; non-loopback Host
+                     headers refused unless named via --allow-host)
 
 Environment: AGENT_LEDGER_HOME overrides the store root (default .agent-ledger).
 `;
@@ -998,7 +1000,9 @@ async function main(argv: string[]): Promise<number> {
 
     case "serve": {
       const port = Number(flag(args, "--port") ?? 4317);
-      const server = await serveConsole(store, port);
+      const allowedHosts = (flag(args, "--allow-host") ?? "")
+        .split(",").map((h) => h.trim()).filter(Boolean);
+      const server = await serveConsole(store, port, "127.0.0.1", { allowedHosts });
       console.log(`agent-ledger console: http://127.0.0.1:${port}  (store: ${store.root})`);
       await new Promise(() => { void server; }); // serve until killed
       return 0;

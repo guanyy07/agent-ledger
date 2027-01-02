@@ -27,7 +27,41 @@ import type { LedgerStore } from "./store.js";
  *   GET  /api/approvals           approval queue
  *   POST /api/approvals/:id       {granted: boolean}
  *   POST /api/runs/:id/fork       {atSeq?: number, name?: string}
+ *
+ * Binding to 127.0.0.1 alone does not keep the browser out: this console
+ * can grant require_approval tool calls, so every request's Host must be
+ * a loopback name (or an explicitly allowed host) — a DNS-rebinding
+ * domain resolving to 127.0.0.1 would otherwise be same-origin with the
+ * console in the victim's browser, able to read the approval queue
+ * (learning the random ids) and POST grants. State-changing POSTs
+ * additionally require a same-origin Origin (when the browser sends
+ * one), which stops plain cross-site CSRF simple requests. Non-browser
+ * local clients send no Origin and keep working.
  */
+
+export interface ConsoleServerOptions {
+  /**
+   * Extra Host names to accept beyond loopback (`localhost`, `127.0.0.0/8`,
+   * `::1`) — e.g. the hostname of a reverse proxy / tunnel you put in
+   * front of the console yourself. Hostnames only, no port. Anything not
+   * listed is refused with 403, whatever it resolves to.
+   */
+  allowedHosts?: string[];
+}
+
+/** Hostname from a Host header value (`name[:port]`, `[ipv6][:port]`), or null. */
+function hostHeaderName(host: string | undefined): string | null {
+  if (!host) return null;
+  const m = /^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/.exec(host.trim());
+  if (!m) return null;
+  return m[1].replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+}
+
+function isLoopbackName(name: string): boolean {
+  if (name === "localhost" || name === "::1") return true;
+  const v4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+  return v4 !== null && v4.slice(1).every((o) => Number(o) <= 255);
+}
 
 /**
  * Per-response CSP nonce. Only a strict base64url-ish charset is
@@ -289,13 +323,41 @@ load().catch(e=>{$("status").textContent="error: "+e.message});
 }
 
 
-export function createConsoleServer(store: LedgerStore): Server {
+export function createConsoleServer(store: LedgerStore, opts: ConsoleServerOptions = {}): Server {
+  const allowed = new Set(
+    (opts.allowedHosts ?? []).map((h) => hostHeaderName(h) ?? h.toLowerCase()));
   return createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const json = (code: number, body: unknown) => {
       res.writeHead(code, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
+    // Host allowlist on every request (see header): a rebound attacker
+    // domain arrives with its own name in Host even though it resolved
+    // to 127.0.0.1, so it never reaches a route — reads included, since
+    // the approval ids it needs for a grant are themselves secret.
+    const hostName = hostHeaderName(req.headers.host);
+    if (hostName === null || (!isLoopbackName(hostName) && !allowed.has(hostName))) {
+      return json(403, { error: `refusing request with non-loopback Host ${JSON.stringify(req.headers.host ?? null)} (DNS-rebinding guard; pass allowedHosts / --allow-host to serve under another name)` });
+    }
+    // CSRF guard on state-changing requests: browsers always send Origin
+    // on POST, and a cross-site simple request cannot forge a same-origin
+    // one. Sec-Fetch-Site is checked too when present. No Origin at all
+    // means a non-browser local client (curl/CLI) — same trust as the
+    // store files themselves, so it is allowed.
+    if (req.method === "POST") {
+      const origin = req.headers.origin;
+      let originOk = true;
+      if (origin !== undefined) {
+        try {
+          originOk = new URL(origin).host.toLowerCase() === (req.headers.host ?? "").toLowerCase();
+        } catch { originOk = false; }
+      }
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (!originOk || (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "none")) {
+        return json(403, { error: "refusing cross-origin POST to the local console (CSRF guard)" });
+      }
+    }
     const readBody = (): Promise<Record<string, unknown>> => new Promise((resolve) => {
       let buf = "";
       req.on("data", (d) => { buf += d; });
@@ -419,7 +481,15 @@ export function createConsoleServer(store: LedgerStore): Server {
   });
 }
 
-export function serveConsole(store: LedgerStore, port = 4317, host = "127.0.0.1"): Promise<Server> {
-  const server = createConsoleServer(store);
+export function serveConsole(
+  store: LedgerStore, port = 4317, host = "127.0.0.1", opts: ConsoleServerOptions = {},
+): Promise<Server> {
+  // Binding a specific non-loopback interface is an explicit choice to
+  // serve under that name/address, so it joins the Host allowlist.
+  // Wildcard binds (0.0.0.0/::) name no host: loopback + allowedHosts
+  // only, never "whatever Host arrives".
+  const allowedHosts = [...(opts.allowedHosts ?? [])];
+  if (host !== "0.0.0.0" && host !== "::" && host !== "*") allowedHosts.push(host);
+  const server = createConsoleServer(store, { allowedHosts });
   return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
 }

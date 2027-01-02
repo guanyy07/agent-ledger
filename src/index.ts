@@ -49,7 +49,7 @@ export { runToOtlpTrace, exportOtlpTrace, otlpTraceId, isoToUnixNano } from "./o
 export type { OtlpTrace, OtlpSpan, OtlpSpanEvent, OtlpKeyValue, OtlpAnyValue, OtlpOptions } from "./otlp.js";
 export { McpProxy } from "./proxy.js";
 export type { ProxyOptions } from "./proxy.js";
-export { createConsoleServer, serveConsole, consoleHtml } from "./server.js";
+export { createConsoleServer, serveConsole, consoleHtml, type ConsoleServerOptions } from "./server.js";
 export { canonical, sha256, hashValue, redact, containsSecret } from "./hash.js";
 export {
   generateKeyFiles, loadPrivateKey, parsePrivateKey, loadPublicKey, parsePublicKeyPem,
