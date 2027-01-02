@@ -194,12 +194,23 @@ export class McpProxy {
       if (!line) continue;
       try {
         const msg = JSON.parse(line) as JsonRpc;
-        if (msg.id !== undefined && msg.id !== null && this.pending.has(msg.id)) {
+        // JSON-RPC ids are per-direction: a server->client *request*
+        // (sampling/createMessage, elicitation/create, roots/list, …)
+        // carries an id from the server's own id space, which routinely
+        // collides with the client's small integer ids. Only a message
+        // with no `method` is a response to a client request — treating
+        // a sampling request whose id matched a pending tools/call as
+        // that call's result recorded `tool.result: null`, dropped the
+        // real result when it arrived, and left replay/resume believing
+        // the call had completed with a null result (reproduced).
+        // Server requests/notifications are forwarded untouched below.
+        const isResponse = msg.method === undefined;
+        if (isResponse && msg.id !== undefined && msg.id !== null && this.pending.has(msg.id)) {
           const { tool, startedAt } = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
           this.opts.store.append(this.opts.runId, "tool.result",
             { result: msg.result ?? msg.error ?? null, latencyMs: Date.now() - startedAt }, tool);
-        } else if (msg.result && typeof msg.result === "object" && "tools" in (msg.result as Record<string, unknown>)) {
+        } else if (isResponse && msg.result && typeof msg.result === "object" && "tools" in (msg.result as Record<string, unknown>)) {
           const tools = (msg.result as { tools: Array<{ name: string }> }).tools;
           this.opts.store.append(this.opts.runId, "note", { toolsList: tools.map((t) => t.name) });
         }

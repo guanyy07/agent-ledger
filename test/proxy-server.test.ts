@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -141,4 +141,54 @@ test("MCP proxy: batch, non-JSON and malformed tools/call are never forwarded", 
   assert.equal(proxy.stats.allowed, 0);
   assert.equal(proxy.stats.passthrough, 0);
   assert.equal(store.verify(run.runId).ok, true, "run not poisoned by malformed calls");
+});
+
+test("MCP proxy: server->client request id collision is not a tool result", async () => {
+  // JSON-RPC ids are per-direction. A server that sends
+  // sampling/createMessage (its own id space) mid-tools/call, reusing
+  // the client's id 1, used to have that request recorded as the call's
+  // `tool.result: null`; the real result was then dropped, and
+  // replay/resume treated the call as completed with a null result.
+  const dir = mkdtempSync(join(tmpdir(), "aledger-"));
+  const serverPath = join(dir, "sampling-server.mjs");
+  writeFileSync(serverPath, `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1,
+      method: "sampling/createMessage", params: { messages: [], maxTokens: 10 } }) + "\\n");
+    setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id,
+      result: { content: [{ type: "text", text: "real result" }], isError: false } }) + "\\n"), 50);
+  }
+});
+`);
+  const store = new LedgerStore(join(dir, "store"));
+  const run = store.createRun("sampling-collision");
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const out = collect(output);
+  const proxy = new McpProxy({
+    store, runId: run.runId, policy: DEFAULT_POLICY,
+    command: process.execPath, args: [serverPath],
+    input, output,
+  });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "read_file", arguments: { path: "x" } } }) + "\n");
+  await wait(500);
+  proxy.close();
+
+  // Both server messages reach the client untouched…
+  const lines = out.lines();
+  assert.ok(lines.some((l) => l.method === "sampling/createMessage"),
+    "sampling request forwarded to the client");
+  assert.ok(lines.some((l) => (l.result as { content?: unknown })?.content),
+    "real tool result forwarded to the client");
+  // …but only the real response is recorded, exactly once.
+  const results = store.readEvents(run.runId).filter((e) => e.kind === "tool.result");
+  assert.equal(results.length, 1, "exactly one tool.result recorded");
+  assert.match(JSON.stringify(results[0].data.result), /real result/);
+  assert.equal(store.verify(run.runId).ok, true);
 });

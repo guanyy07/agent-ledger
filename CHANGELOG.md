@@ -1,6 +1,17 @@
 # Changelog
 
 ## [Unreleased]
+- MCP proxy: server→client requests are no longer mistaken for tool
+  results (data integrity). JSON-RPC ids are per-direction, but the
+  proxy matched any server message whose id was a pending `tools/call`
+  — so a server sending `sampling/createMessage` (or elicitation/roots)
+  mid-call, reusing the client's small integer id from its own id
+  space, had that request recorded as the call's `tool.result: null`,
+  the real result was dropped when it arrived, and replay/resume then
+  treated the call as completed with a null result (reproduced). Only
+  a server message with no `method` is now treated as a response (for
+  both tool-result recording and the tools/list note); server
+  requests/notifications are forwarded untouched. Tests 180 → 181.
 - `fork` refuses a non-integer `atSeq`: the range check only compared,
   so a fractional seq (CLI `--at 1.5`, console POST body) minted a
   child whose `meta.forkedAtSeq` failed `verify()` forever (never
