@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, ftruncateSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { canonical, hashValue, sha256 } from "./hash.js";
@@ -286,14 +286,15 @@ export class LedgerStore {
   }
 
   /**
-   * Per-run advisory lock (`runs/<id>/.append.lock`, O_EXCL create) so two
-   * processes appending to the same run cannot both read the same headHash
-   * and fork the chain / duplicate a seq. Fail-closed: on timeout we throw
-   * rather than append unlocked. A lock older than lockStaleMs is stolen
-   * (holder presumably crashed mid-append; verify() will surface any tear).
+   * Advisory file lock (O_EXCL create) shared by the per-run append lock
+   * and the per-approval decision lock: the store is multi-process by
+   * design (proxy + console + CLI), so read-check-write sequences need
+   * the same exactly-one-winner guarantee in both places. Fail-closed:
+   * on timeout we throw rather than proceed unlocked. A lock older than
+   * lockStaleMs is stolen (holder presumably crashed mid-write;
+   * verify() will surface any tear in a run log).
    */
-  private withRunLock<T>(runId: string, fn: () => T): T {
-    const lockPath = join(this.runDir(runId), ".append.lock");
+  private withFileLock<T>(lockPath: string, timeoutMessage: string, fn: () => T): T {
     const deadline = Date.now() + this.lockTimeoutMs;
     let fd: number | undefined;
     for (;;) {
@@ -309,9 +310,7 @@ export class LedgerStore {
             continue;
           }
         } catch { continue; } // lock vanished between checks; retry
-        if (Date.now() >= deadline) {
-          throw new Error(`run ${runId} is locked by another process (timed out after ${this.lockTimeoutMs}ms); refusing to append unlocked`);
-        }
+        if (Date.now() >= deadline) throw new Error(timeoutMessage);
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
       }
     }
@@ -321,6 +320,19 @@ export class LedgerStore {
       closeSync(fd);
       try { unlinkSync(lockPath); } catch { /* already stolen/removed */ }
     }
+  }
+
+  /**
+   * Per-run append lock (`runs/<id>/.append.lock`) so two processes
+   * appending to the same run cannot both read the same headHash and
+   * fork the chain / duplicate a seq.
+   */
+  private withRunLock<T>(runId: string, fn: () => T): T {
+    return this.withFileLock(
+      join(this.runDir(runId), ".append.lock"),
+      `run ${runId} is locked by another process (timed out after ${this.lockTimeoutMs}ms); refusing to append unlocked`,
+      fn,
+    );
   }
 
   private runDir(runId: string): string {
@@ -942,7 +954,25 @@ export class LedgerStore {
       ...req, args: redactWithProfile(req.args, profile) as Record<string, unknown>,
       status: "pending", requestedAt: new Date().toISOString(),
     };
-    writeFileSync(join(this.root, "approvals", `${full.id}.json`), JSON.stringify(full, null, 2) + "\n");
+    // Publish atomically and never overwrite: write a temp file, then
+    // hard-link it into place — link(2) fails with EEXIST if the id is
+    // taken, so reusing an id cannot reset a pending approval to
+    // different tool/args under the human about to decide it, nor
+    // resurrect a decided one for a second grant. Pollers
+    // (listApprovals in the proxy/console) also never see a torn file.
+    const path = join(this.root, "approvals", `${full.id}.json`);
+    const tmp = `${path}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+    writeFileSync(tmp, JSON.stringify(full, null, 2) + "\n");
+    try {
+      linkSync(tmp, path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error(`approval already exists: ${full.id} (ids are single-use; refusing to overwrite)`);
+      }
+      throw err;
+    } finally {
+      try { unlinkSync(tmp); } catch { /* already gone */ }
+    }
     return full;
   }
 
@@ -962,21 +992,43 @@ export class LedgerStore {
     assertValidLedgerId(id, "approval");
     const path = join(this.root, "approvals", `${id}.json`);
     if (!existsSync(path)) throw new Error(`approval not found: ${id}`);
-    const req = JSON.parse(readFileSync(path, "utf8")) as ApprovalRequest;
-    if (req.status !== "pending") throw new Error(`approval ${id} already ${req.status}`);
-    req.status = granted ? "granted" : "denied";
-    req.decidedAt = new Date().toISOString();
-    req.decidedBy = decidedBy;
-    writeFileSync(path, JSON.stringify(req, null, 2) + "\n");
-    // A hand-crafted approval file could carry a traversal runId;
-    // treat it like a missing run (decision stands, nothing appended)
-    // instead of letting runDir throw after the decision was written.
-    if (isValidLedgerId(req.runId) && typeof req.tool === "string"
-      && existsSync(join(this.runDir(req.runId), "meta.json"))) {
-      this.append(req.runId, granted ? "approval.granted" : "approval.denied",
-        { approvalId: id, decidedBy }, req.tool);
-    }
-    return req;
+    // Exactly one decider wins, across processes. The queue is shared
+    // by design — console, CLI, and the proxy's own timeout all decide
+    // through here — and the old unlocked read-check-write let two of
+    // them both succeed: the file kept whichever decision landed last,
+    // the ledger recorded both approval.granted and approval.denied,
+    // and the proxy polling the file could forward a write whose final
+    // recorded decision was "denied". The whole decide (re-read,
+    // status check, atomic publish, ledger append) runs under a
+    // per-approval lock; the loser re-reads the winner's decision and
+    // gets the "already …" error. Lock order is approval -> run append
+    // (the append below); nothing takes them in the opposite order.
+    return this.withFileLock(
+      join(this.root, "approvals", `${id}.lock`),
+      `approval ${id} is locked by another process (timed out after ${this.lockTimeoutMs}ms); refusing to decide unlocked`,
+      () => {
+        const req = JSON.parse(readFileSync(path, "utf8")) as ApprovalRequest;
+        if (req.status !== "pending") throw new Error(`approval ${id} already ${req.status}`);
+        req.status = granted ? "granted" : "denied";
+        req.decidedAt = new Date().toISOString();
+        req.decidedBy = decidedBy;
+        // Atomic publish (tmp + rename, like writeMeta): the proxy
+        // polls this file, and a torn read would throw inside its
+        // approval wait instead of returning the decision.
+        const tmp = `${path}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+        writeFileSync(tmp, JSON.stringify(req, null, 2) + "\n");
+        renameSync(tmp, path);
+        // A hand-crafted approval file could carry a traversal runId;
+        // treat it like a missing run (decision stands, nothing appended)
+        // instead of letting runDir throw after the decision was written.
+        if (isValidLedgerId(req.runId) && typeof req.tool === "string"
+          && existsSync(join(this.runDir(req.runId), "meta.json"))) {
+          this.append(req.runId, granted ? "approval.granted" : "approval.denied",
+            { approvalId: id, decidedBy }, req.tool);
+        }
+        return req;
+      },
+    );
   }
 
   // ---- replay bundles ----

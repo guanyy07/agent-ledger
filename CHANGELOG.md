@@ -1,6 +1,26 @@
 # Changelog
 
 ## [Unreleased]
+- Approval decisions are exactly-once across processes (security): the
+  approval queue is shared by design — proxy creates/polls, console and
+  CLI decide, and the proxy's own timeout decides too — but
+  `decideApproval` was an unlocked read-check-write, so two deciders
+  racing (e.g. a console grant against the proxy timeout) could both
+  succeed: the file kept whichever decision landed last, the ledger
+  recorded both `approval.granted` and `approval.denied`, and the
+  proxy polling the file could forward a write whose final recorded
+  decision was "denied" (reproduced: both deciders won in 21/30
+  two-process trials). The whole decide — re-read, status check,
+  atomic tmp+rename publish, ledger append — now runs under a
+  per-approval O_EXCL lock (same fail-closed timeout / stale-steal
+  semantics as the append lock, via a shared `withFileLock`); the
+  loser re-reads the winner's decision and gets the "already …"
+  error, and exactly one decision event is appended. `createApproval`
+  likewise refuses an existing id (atomic tmp+hard-link publish)
+  instead of overwriting it — reusing an id used to reset a pending
+  approval to different tool/args under the human about to decide it,
+  or resurrect a decided one for a second grant. Pollers never see a
+  torn approval file from either path. Tests 176 → 179.
 - Policy parsing fail-closed (security): `parsePolicy` now validates
   every field's type, not just decisions and regexes. Previously
   malformed types failed open (all reproduced before the fix):
